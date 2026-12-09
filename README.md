@@ -187,7 +187,7 @@ sandbox/
 ├── Directory.Packages.props               # package versions, including KubernetesLearning.Contracts
 ├── Directory.Build.props                  # copy from platform/lint, like .editorconfig; .lint-sync records the commit
 └── .github/workflows/                     # ci.yml (platform's dotnet-ci and the harness AOT publish), contracts-bump.yml and
-                                           # lint-sync.yml (the update bot); release.yml with platform#20
+                                           # lint-sync.yml (the update bot), release.yml (platform's sandbox-release)
 ```
 
 ## Packages
@@ -215,10 +215,13 @@ No VMs run on your machine. For quick runs, start `envmgr` with `dotnet run` and
 
 ## Releases
 
-Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR title like `contracts` (platform#20):
-- `envmgr` and `harness` binaries for **linux-x64 and linux-arm64** → GitHub Releases
-- `KubernetesLearning.SandboxClient` → GitHub Packages
-- the scenario images (`demo-web`, `traffic-probe`), multi-arch → GHCR
+Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR title like `contracts`: `release.yml` calls `platform`'s `sandbox-release.yml`, and `platform`'s README has the version rules. A `docs`, `chore`, `ci` or `build(deps)` merge publishes nothing. Each release has:
+- the `vX.Y.Z` tag, made by CI
+- a GitHub Release with `harness-<rid>` (Native AOT), `envmgr-<rid>` and `sbx-<rid>` (self-contained single files) for **linux-x64 and linux-arm64**, and `SHA256SUMS`. Release files lose their executable bit, so the installer sets it.
+- `KubernetesLearning.SandboxClient` at the same version → GitHub Packages
+- from sandbox#12 and #13, the node and workstation images → GHCR; later the scenario images (`demo-web`, `traffic-probe`), multi-arch
+
+The staging deploy in the private `infra` repo installs each release's linux-x64 `envmgr` and `sbx` (infra#3).
 
 The qcow2 sandbox template (x64), with the matching harness baked in, is built by Packer through `platform`'s `sandbox-template.yml`. It needs KVM, so it runs on the self-hosted runner on the course VM. This repo is public and can't use that runner, so the private deploy repo starts the build. The template stays on the VM, where the provider picks it up.
 

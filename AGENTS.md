@@ -41,7 +41,8 @@ sandbox/
 ├── Directory.Packages.props               # package versions, including KubernetesLearning.Contracts
 ├── Directory.Build.props                  # copy from platform/lint, like .editorconfig; .lint-sync records the commit
 └── .github/workflows/                     # ci.yml: platform's dotnet-ci, plus the harness AOT publish;
-                                           # contracts-bump.yml, lint-sync.yml: the update bot
+                                           # contracts-bump.yml, lint-sync.yml: the update bot;
+                                           # release.yml: platform's sandbox-release on pushes to main
 ```
 
 ## Build and check
@@ -77,7 +78,7 @@ CI (`.github/workflows/ci.yml`) reports `ci / .NET checks`, `Native AOT (linux-x
 
 ## Releases and dependencies
 
-- Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR title like `contracts` (platform#20): the binaries, the `SandboxClient` package and the scenario images. The sandbox template is built from the private deploy repo, because public repos can't use the self-hosted runner.
+- Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR title like `contracts`: `.github/workflows/release.yml` calls `platform`'s `sandbox-release.yml`, which pushes the `vX.Y.Z` tag, a GitHub Release with `harness-<rid>`, `envmgr-<rid>` and `sbx-<rid>` for linux-x64 and linux-arm64 plus `SHA256SUMS`, and the `SandboxClient` package. `envmgr` and `sbx` ship as self-contained single files, so they must stay single-file safe (no `Assembly.Location`). The node and workstation images join the release with sandbox#12 and #13. A PR title's type decides whether its merge releases, so pick it with care. The sandbox template is built from the private deploy repo, because public repos can't use the self-hosted runner.
 - New `contracts` versions arrive as bot commits, `build(deps): bump contracts to X.Y.Z`, from `.github/workflows/contracts-bump.yml`, which calls `platform`'s update bot on `repository_dispatch`. The bot runs `platform`'s `dotnet-ci` on the commit before it pushes to `main`, not the Native AOT publish, which runs only on PRs. If that fails, it opens a PR here instead; fix the code in that PR.
 - New lint configs arrive the same way, as `chore: sync lint configs` from `.github/workflows/lint-sync.yml` after a change to `platform/lint/`. If the new rules break the build, the bot opens a PR instead; fix the code in that PR.
 - `KubernetesLearning.Contracts` is pinned once, on one line in `Directory.Packages.props` (Central Package Management), and every project references it without a version, so the bot can find and bump it. New packages get their version there too. See `platform`'s README, Update bot.

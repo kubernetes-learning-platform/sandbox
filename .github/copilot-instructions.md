@@ -32,6 +32,7 @@ This repo runs the disposable per-session lab of kubernetes-learning-platform, a
 - PR titles are Conventional Commits (`feat: short description`), one line, at most 72 characters, no trailing period.
 - Files are UTF-8 with LF line endings. Scripts go in `scripts/`.
 - CI runs `platform`'s `dotnet-ci` (lint copies, format check, Release build) and publishes the harness as Native AOT for linux-x64 and linux-arm64. There are no tests yet.
+- Every `feat` or `fix` merge to `main` publishes a release through `platform`'s `sandbox-release.yml`: the binaries for linux-x64 and linux-arm64 and the `SandboxClient` package. `envmgr` and `sbx` ship as self-contained single files, so flag code that breaks single-file publishing, such as `Assembly.Location`.
 - `contracts-bump.yml` and `lint-sync.yml` run `platform`'s update bot on `repository_dispatch`, never on PRs. `KubernetesLearning.Contracts` is pinned once in `Directory.Packages.props`; flag a `Version` on a `PackageReference` or a second pin, because the bot bumps only that line. Every workflow job that restores packages grants `packages: read` and passes `GITHUB_PACKAGES_TOKEN`.
 
 ## Don't
