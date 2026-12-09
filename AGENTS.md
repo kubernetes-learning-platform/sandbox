@@ -16,7 +16,7 @@ Everything that runs a sandbox for kubernetes-learning-platform, a live Kubernet
 Providers: `SysboxProvider` (per session a Docker network, three node containers and a workstation container, all under Sysbox; the Hetzner test VM now, and the course VM if it has no KVM), `QemuProvider` (a QEMU/libvirt VM per session with the nodes inside; the course VM if it has KVM, tested on a home Proxmox server) and `ProcessProvider` (the harness as a plain process, for tests and quick runs). Which one the course VM runs is OPEN until platform#6.
 
 - **Owner:** Filip.
-- **Status:** scaffolded (sandbox#1). The four projects are empty and build; there are no tests yet.
+- **Status:** scaffolded (sandbox#1). `SandboxClient` has `ISandboxSession`, its factory, `AddSandboxClient` and the `steady` fake (sandbox#7); the other three projects are empty and build. There are no tests yet.
 - **Design:** `README.md` here, ARCHITECTURE §4.2, §4.3 and §10, and ADR 0003 and ADR 0004 in the `docs` repo. Where they disagree, the `docs` repo wins.
 
 ## Layout
@@ -26,7 +26,7 @@ sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Queue/, Providers/{Sysbox,Qemu,Process}/, Lifecycle/
 │   ├── KubernetesLearning.Harness/        # harness, Native AOT: Transport/, Handlers/, Faults/, Watch/, Topology/, Traffic/, Native/
-│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, SandboxSession, Fakes/
+│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/; SandboxSession (sandbox#10)
 │   └── KubernetesLearning.Sbx/            # sbx, the dev CLI
 ├── tests/                                 # from Milestone 2 or 3: SandboxClient, EnvManager, Harness and Integration tests
 ├── images/
@@ -68,10 +68,13 @@ CI (`.github/workflows/ci.yml`) reports `ci / .NET checks`, `Native AOT (linux-x
 - **api link drops.** The `Connect` stream breaks whenever `envmgr` restarts. A dropped api stream must not close the harness connection, and a reattach triggers a `SnapshotRequest`.
 - **Work queue.** Manual acks, redeliveries handled idempotently by `requestId`, the result published before the ack, never more than `Sandbox__MaxConcurrent`. Only start and teardown use the queue; the harness never touches it.
 - **Lifecycle.** libvirt (or Docker) is the source of truth for which sandboxes exist; the state dir holds only tokens and IP leases. After a restart, re-adopt running sandboxes instead of recreating them. Failed creates don't leak sandboxes, qcow2 overlays, IP leases, tokens or cloud-init seeds.
+- **SandboxClient.** `api` sees only `ISandboxSession`, `ISandboxSessionFactory` and `AddSandboxClient`, and the README shows how it uses them. Adding a member is fine; changing or removing one breaks `api` and needs a `!` PR title. Frames go out as copies, never as objects the fake or the session keeps changing. The fake's UIDs come from the sandbox ID, and its edge IDs are `<type>:<from_id>:<to_id>` with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses`, which the harness's topology must match. A new fake script goes in `Fakes/Scripts/` and `FakeScripts`, and the README's table.
 - **Faults** go through the `FaultLedger` with their undo action. **Checks** stay cheap: they run in every sandbox every few seconds.
 - **Both architectures.** Binaries ship for linux-x64 and linux-arm64. No x64-only assumptions.
 - **Types and config.** Message types come from the `KubernetesLearning.Contracts` package, never hand-written. Config is env vars only; `README.md` lists them.
 - **Scripts** go in `scripts/`.
+- **Doc comments.** No XML doc comments (`///`) in hand-written code; the README documents the public API. gRPC methods are documented by their `rpc` comments in `contracts`' `.proto` files, which the generated base classes carry, so their C# overrides get none. In `api`, controller actions get a short `[EndpointSummary("...")]` instead. Generated code is left as generated.
+- **Field names.** Private fields are camelCase with no `_` prefix, from the shared `.editorconfig`. Use `this.` only where a parameter has the same name.
 
 ## Releases and dependencies
 
