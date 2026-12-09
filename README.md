@@ -83,8 +83,8 @@ Every provider uses the same harness WebSocket endpoint, `Hello` handshake and o
 
 | Provider | Where | How |
 |---|---|---|
-| `SysboxProvider` | The team's Hetzner test VM now, and the course VM if it has no KVM | Per session: its own Docker network, `cp`, `w1` and `w2` from the node image and a workstation container from `images/workstation/`, all under Sysbox and never `--privileged`. Built first. |
-| `QemuProvider` | The course VM if it has KVM. Tested in a nested Ubuntu VM on a small home Proxmox server. | A linked clone per session: a qcow2 overlay on the template image, run by libvirt as `kl-sbx-<id>` and driven through `virsh`. A cloud-init NoCloud seed sets its IP and writes `harness.env`. The nodes run inside it, and libvirt keeps it running through `envmgr` restarts. |
+| `SysboxProvider` | The staging sandbox host, `oracle`, now, and the course VM if it has no KVM | Per session: its own Docker network, `cp`, `w1` and `w2` from the node image and a workstation container from `images/workstation/`, all under Sysbox and never `--privileged`. Built first. |
+| `QemuProvider` | The course VM if it has KVM. Tested on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server. | A linked clone per session: a qcow2 overlay on the template image, run by libvirt as `kl-sbx-<id>` and driven through `virsh`. A cloud-init NoCloud seed sets its IP and writes `harness.env`. The nodes run inside it, and libvirt keeps it running through `envmgr` restarts. |
 | `ProcessProvider` | Quick local runs, and tests later | The harness as a plain process, with no nodes |
 
 Which one the course VM runs depends on nested virtualization (OPEN until platform#6).
@@ -180,7 +180,7 @@ sandbox/
 │   └── scenarios/                         # custom scenario images, until the `scenarios` repo exists
 │       ├── demo-web/                      # v1, v2; replies with its pod name
 │       └── traffic-probe/                 # tiny curl loop used by the traffic probe
-├── scripts/                               # image builds, test VM setup
+├── scripts/                               # image builds
 ├── KubernetesLearning.Sandbox.slnx
 ├── global.json                            # SDK 10.0
 ├── nuget.config                           # nuget.org, plus GitHub Packages for KubernetesLearning.*
@@ -208,7 +208,7 @@ A classic personal access token with `read:packages` works too. CI passes its ow
 
 Set `GITHUB_PACKAGES_TOKEN` first (see [Packages](#packages)). Build with `dotnet build -c Release` and check formatting with `dotnet format --verify-no-changes`. CI also publishes the harness as Native AOT for linux-x64 and linux-arm64; on a Mac, `dotnet publish src/KubernetesLearning.Harness -c Release -r osx-arm64` checks the AOT build. There are no tests yet.
 
-No VMs run on your machine. For quick runs, start `envmgr` with `dotnet run` and `Provider=Process`: the harness runs as a plain process and dials `envmgr` over WebSocket, as it does in a real sandbox, with no nodes. Real sandboxes run on the team's Hetzner test VM through the Sysbox provider (sandbox#11). The QEMU path is tested in a nested Ubuntu VM on a small home Proxmox server with KVM.
+No VMs run on your machine. For quick runs, start `envmgr` with `dotnet run` and `Provider=Process`: the harness runs as a plain process and dials `envmgr` over WebSocket, as it does in a real sandbox, with no nodes. Real sandboxes run on the staging sandbox host, `oracle`, an arm64 Oracle Cloud VM, through the Sysbox provider; every release deploys there on its own (sandbox#11, [ADR 0006 §6](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0006-staging-and-infra-as-code.md#6-the-sysbox-sandboxes-move-to-oracle-decided-2026-12-08)). The QEMU path is tested later on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server with KVM.
 
 - envmgr settings are env vars only: `Provider=Sysbox|Qemu|Process`, `Grpc__Listen`, `Harness__Listen`, `RabbitMq__Url`, `Libvirt__Uri`, `Qemu__TemplateImage`, `Qemu__StoragePool`, `Sandbox__Subnet`, `Sandbox__MaxConcurrent`, `WarmPool__Size`, `StateDir`, `Sandbox__MaxLifetime`.
 - Harness settings: `Harness__Url`, `Harness__SandboxId`, `Harness__Token`.
