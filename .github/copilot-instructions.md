@@ -5,7 +5,7 @@ This repo runs the disposable per-session lab of kubernetes-learning-platform, a
 ## Projects (.NET 10)
 - `KubernetesLearning.EnvManager`: daemon under systemd on the course VM. Sysbox, QEMU/libvirt and process providers, one reconcile loop (warm pool, capacity cap, lifetime limit, re-adoption), a RabbitMQ consumer, the harness relay, and one gRPC service for `api` on the same machine.
 - `KubernetesLearning.Harness`: **Native AOT** program inside every sandbox. Exec, PTY, files, faults, scenario checks, Kubernetes and Docker watchers, topology, traffic probe.
-- `KubernetesLearning.SandboxClient`: NuGet package `api` uses (`ISandboxSession`, plus `FakeSandboxSession` for tests).
+- `KubernetesLearning.SandboxClient`: NuGet package `api` uses: `ISandboxSession`, `ISandboxSessionFactory` and `AddSandboxClient`, which reads `Sandbox__Mode` and `Sandbox__FakeScript`, plus `FakeSandboxSession`, a scripted cluster.
 - `KubernetesLearning.Sbx`: dev CLI.
 - Message types come from the `KubernetesLearning.Contracts` package. Never hand-write duplicates.
 
@@ -17,6 +17,7 @@ This repo runs the disposable per-session lab of kubernetes-learning-platform, a
 - **Isolation.** Secrets and API keys never enter a sandbox; it gets only its own one-time token. The sandbox network reaches nothing but envmgr's harness endpoint. Nothing is downloaded at runtime: every image is baked into the sandbox template. Nodes and workstations run under Sysbox, never `--privileged`. Flag anything that gives the learner sudo or Docker access on the workstation, or lets them read the harness token.
 - **api link drops.** The api `Connect` stream breaks whenever envmgr restarts. A dropped api stream must not close the harness connection, and a reattach must trigger a `SnapshotRequest`. Flag code that ties the harness connection's lifetime to the api stream.
 - **Work queue.** Manual acks, and redeliveries handled idempotently by `requestId`. Publish the result before acking. Never exceed `Sandbox__MaxConcurrent`. Only start and teardown use the queue, and the harness never touches it.
+- **SandboxClient's public API.** Changing or removing an `ISandboxSession` member breaks `api`, so it needs a `!` PR title; adding one doesn't. Frames must be copies, not objects the session keeps changing. Edge IDs are `<type>:<from_id>:<to_id>` with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses`, the same in the fake and the harness.
 - **Checks stay cheap.** They run in every sandbox every few seconds. Flag slow or heavy checks.
 - **libvirt and Docker.** libvirt only through the `Virsh` wrapper with generated domain XML, and Docker only through the Sysbox provider's `docker` CLI wrapper. Linked clones are qcow2 overlays on the template, never full copies. Wait for a domain to reach the expected state before the next step.
 - **Faults.** Every fault goes through the `FaultLedger` with its undo action, so it can be reverted and marked in the UI. Flag ad-hoc shell commands that break things outside the ledger.

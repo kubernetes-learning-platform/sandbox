@@ -102,6 +102,63 @@ Which one the course VM runs depends on nested virtualization (OPEN until platfo
 
 The `Connect` stream to `api` breaks when `envmgr` restarts or the stream fails. If it breaks, `envmgr` keeps the harness connection open and the sandbox keeps running. When `api` reattaches, `envmgr` sends the harness a `SnapshotRequest`, so `api` starts again from a full topology instead of stitching diffs across the gap. `SandboxClient` redials with backoff and reports the drop to `api`.
 
+## SandboxClient
+
+`api` uses a sandbox only through `ISandboxSession`, on the contracts types. Only this repo implements it, so adding a member doesn't break `api`; changing or removing one does, and needs a `!` release.
+
+| Member | What it does |
+|---|---|
+| `SandboxId` | The sandbox the session is attached to |
+| `State` | `IAsyncEnumerable<HarnessFrame>`: snapshots, diffs, events and cluster status, in order. A snapshot comes first, after `RequestSnapshotAsync`, and after the link comes back. Frames are kept from the moment the session opens until they are read; one reader; it ends when the session is disposed. |
+| `Link`, `LinkChanged` | `Live` or `Reconnecting`. The event carries `ReconnectAttempt` and `LastStateAt`, the fields of `SessionStatus` while reconnecting. |
+| `ExecAsync(target, argv, actor)` | Runs a command and returns `ExecResult`: stdout, stderr and the `ExecExit`. A failure the sandbox reports (unknown node, timeout, link down) is the `ExecExit`'s error, not an exception. |
+| `RequestSnapshotAsync()` | Asks for a fresh snapshot, which arrives on `State` |
+
+`api` registers it once, and `Sandbox__Mode` picks the implementation:
+
+```csharp
+builder.Services.AddSandboxClient(builder.Configuration);
+```
+
+Then a `LiveSession` opens one session per live session and disposes it when the session ends. In fake mode `api` has no sandbox ID, so it passes the session's ID; the fake ignores the host.
+
+```csharp
+await using var sandbox = await factory.OpenAsync(session.SandboxId ?? session.Id.ToString(), session.SandboxHost, cancellationToken);
+sandbox.LinkChanged += OnLinkChanged;
+await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
+{
+    var message = frame.BodyCase switch
+    {
+        HarnessFrame.BodyOneofCase.Snapshot => new ServerMessage { TopologySnapshot = frame.Snapshot },
+        HarnessFrame.BodyOneofCase.Diff => new ServerMessage { TopologyDiff = frame.Diff },
+        HarnessFrame.BodyOneofCase.ClusterEvent => new ServerMessage { ClusterEvent = frame.ClusterEvent },
+        _ => null,
+    };
+}
+```
+
+| Setting (in `api`) | Values |
+|---|---|
+| `Sandbox__Mode` | `Fake`, or `Real` once `SandboxSession` exists (sandbox#10). Anything else fails at startup. |
+| `Sandbox__FakeScript` | `steady`, the default. `rollout`, `crashloop` and `node-down` follow with sandbox#17. |
+
+`AddSandboxClient` uses the `TimeProvider` registered in `api`, or the system clock. Tests can skip it and create `new FakeSandboxSession(id, "steady", fakeTimeProvider)` directly.
+
+### The fake
+
+`FakeSandboxSession` needs no `envmgr`. Its `steady` script is three nodes (`cp`, `w1`, `w2`), a Deployment `web` with three nginx pods, one per node, through a ReplicaSet, and a Service `web` that selects them. The snapshot is revision 1. Then, every 20 seconds, one pod is replaced, oldest first, in three diffs that each move the revision on by one:
+
+| Seconds into the cycle | Diff | Events after it |
+|---|---|---|
+| 15 | The oldest pod goes Terminating and its `selects` edge `NOT_READY`. Its replacement appears Pending, with `owns` and a `NOT_READY` `selects` edge. The Deployment and ReplicaSet show 2 of 3 ready, Progressing, and the Service 2 endpoints. | `Killing`, `SuccessfulCreate` |
+| 17 | The old pod and its edges are removed. The replacement is ContainerCreating, with a `runs_on` edge to the old pod's node. | `Scheduled` |
+| 20 | The replacement is Running and ready, its `selects` edge OK, the workloads 3 of 3 and Available, and the Service 3 endpoints. | `Pulled`, `Created`, `Started` |
+
+- Every kind of change shows up: entities and edges added, changed and removed.
+- UIDs are version 8 UUIDs derived from the sandbox ID and the object's name, so one sandbox ID always gives the same UIDs. Edge IDs are `<type>:<from_id>:<to_id>`, with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses` as the type; the harness's topology uses the same names.
+- Exec returns `fake: ran <argv> on the workstation` (or `on w2`) and exit code 0. An unknown node is `NOT_FOUND`, an empty command or a missing actor `INVALID_ARGUMENT`.
+- `DropLink()` and `RestoreLink()` act out a link drop: `Reconnecting`, no frames, and exec fails with a retryable `UNAVAILABLE`; then `Live` and a fresh snapshot. The script keeps running meanwhile, so that snapshot has a later revision.
+
 ## Layout
 
 ```
@@ -109,7 +166,7 @@ sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Queue/, Providers/{Sysbox,Qemu,Process}/, Lifecycle/
 │   ├── KubernetesLearning.Harness/        # harness, Native AOT: Transport/, Handlers/, Faults/, Watch/, Topology/, Traffic/, Native/
-│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, SandboxSession, Fakes/
+│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/; SandboxSession (sandbox#10)
 │   └── KubernetesLearning.Sbx/            # sbx, the dev CLI
 ├── tests/                                 # from Milestone 2 or 3
 │   ├── SandboxClient.Tests/
