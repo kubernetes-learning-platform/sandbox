@@ -1,0 +1,19 @@
+name: release
+
+# Publishes a release for a feat or fix merge to main; the commit subject picks the version.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      packages: write
+    uses: kubernetes-learning-platform/platform/.github/workflows/sandbox-release.yml@main
