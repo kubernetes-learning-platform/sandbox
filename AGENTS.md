@@ -13,7 +13,7 @@ Everything that runs a sandbox for kubernetes-learning-platform, a live Kubernet
 | `KubernetesLearning.SandboxClient` | The client `api` uses: `ISandboxSession`, plus `FakeSandboxSession`, a scripted cluster | NuGet → GitHub Packages |
 | `KubernetesLearning.Sbx` | Dev CLI: `sbx create \| list \| exec \| watch \| destroy` | Not shipped |
 
-Providers: `SysboxProvider` (per session a Docker network, three node containers and a workstation container, all under Sysbox; the Hetzner test VM now, and the course VM if it has no KVM), `QemuProvider` (a QEMU/libvirt VM per session with the nodes inside; the course VM if it has KVM, tested on a home Proxmox server) and `ProcessProvider` (the harness as a plain process, for tests and quick runs). Which one the course VM runs is OPEN until platform#6.
+Providers: `SysboxProvider` (per session a Docker network, three node containers and a workstation container, all under Sysbox; the staging sandbox host, `oracle`, now, and the course VM if it has no KVM), `QemuProvider` (a QEMU/libvirt VM per session with the nodes inside; the course VM if it has KVM, tested on a home Proxmox server) and `ProcessProvider` (the harness as a plain process, for tests and quick runs). Which one the course VM runs is OPEN until platform#6.
 
 - **Owner:** Filip.
 - **Status:** scaffolded (sandbox#1). `SandboxClient` has `ISandboxSession`, its factory, `AddSandboxClient` and the `steady` fake (sandbox#7); the other three projects are empty and build. There are no tests yet.
@@ -34,7 +34,7 @@ sandbox/
 │   ├── workstation/                       # the workstation container for the Sysbox provider
 │   ├── base/                              # Packer (QEMU builder) → the qcow2 sandbox template
 │   └── scenarios/                         # demo-web, traffic-probe
-├── scripts/                               # image builds, test VM setup
+├── scripts/                               # image builds
 ├── KubernetesLearning.Sandbox.slnx
 ├── global.json                            # SDK 10.0
 ├── nuget.config                           # nuget.org, plus GitHub Packages for KubernetesLearning.*
@@ -54,7 +54,7 @@ The solution is `KubernetesLearning.Sandbox.slnx`, with SDK 10.0 pinned in `glob
 - `../platform/lint/sync.sh --check .`, with `platform` at the commit in `.lint-sync`
 - the harness as Native AOT: `dotnet publish src/KubernetesLearning.Harness -c Release -r <rid>`. CI publishes linux-x64 and linux-arm64 on native runners; AOT can't cross-compile from macOS, so locally use `-r osx-arm64` to check the AOT build.
 
-CI (`.github/workflows/ci.yml`) reports `ci / .NET checks`, `Native AOT (linux-x64)` and `Native AOT (linux-arm64)`, all required in the `main` ruleset. Local development runs no VMs: run `envmgr` with `Provider=Process` for quick runs. Real sandboxes run on the team's Hetzner test VM (sandbox#11).
+CI (`.github/workflows/ci.yml`) reports `ci / .NET checks`, `Native AOT (linux-x64)` and `Native AOT (linux-arm64)`, all required in the `main` ruleset. Local development runs no VMs: run `envmgr` with `Provider=Process` for quick runs. Real sandboxes run on the staging sandbox host, `oracle`, an arm64 Oracle Cloud VM that gets every release on its own (sandbox#11, ADR 0006 §6).
 
 **Lint configs.** `.editorconfig`, `Directory.Build.props` and `.lint-sync` are copies from `platform/lint/`: every warning is an error, `AnalysisLevel=latest-recommended`, and code style is enforced on build and by `dotnet format`. Don't edit them here; change `platform/lint/` instead, and CI fails a hand edit. Build settings for this repo go in the `.csproj` files or a nested `Directory.Build.props` that imports the root one. They were made with `lint/sync.sh --dotnet`. Projects fresh from `dotnet new` don't pass as generated: run `dotnet format` once, because the templates ship CRLF line endings and a byte order mark, then seal the template's types and add their access modifiers.
 
