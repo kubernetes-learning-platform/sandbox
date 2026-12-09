@@ -3,6 +3,12 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
+    <PackageId>KubernetesLearning.SandboxClient</PackageId>
+    <Description>The client api uses to drive a kubernetes-learning-platform sandbox, with a scripted fake.</Description>
+    <Authors>kubernetes-learning-platform</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/kubernetes-learning-platform/sandbox</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 
   <ItemGroup>
