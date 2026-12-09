@@ -157,7 +157,7 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 - Every kind of change shows up: entities and edges added, changed and removed.
 - UIDs are version 8 UUIDs derived from the sandbox ID and the object's name, so one sandbox ID always gives the same UIDs. Edge IDs are `<type>:<from_id>:<to_id>`, with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses` as the type; the harness's topology uses the same names.
 - Exec returns `fake: ran <argv> on the workstation` (or `on w2`) and exit code 0. An unknown node is `NOT_FOUND`, an empty command or a missing actor `INVALID_ARGUMENT`.
-- `DropLink()` and `RestoreLink()` act out a link drop: `Reconnecting`, no frames, and exec fails with a retryable `UNAVAILABLE`; then `Live` and a fresh snapshot. The script keeps running meanwhile, so that snapshot has a later revision.
+- `DropLink()` and `RestoreLink()` act out a link drop: `Reconnecting`, no frames, and exec fails with a retryable `UNAVAILABLE`; then `Live` and a fresh snapshot. The script keeps running meanwhile, so that snapshot has a later revision. `RequestSnapshotAsync` does nothing while the link is down, since a snapshot follows when it comes back.
 
 ## Layout
 

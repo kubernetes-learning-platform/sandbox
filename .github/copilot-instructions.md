@@ -26,6 +26,7 @@ This repo runs the disposable per-session lab of kubernetes-learning-platform, a
 - **Concurrency and cleanup.** Cancellation tokens get passed through, sockets and processes are disposed, and failed creates don't leak sandboxes, qcow2 overlays, IP leases, tokens or cloud-init seeds.
 - **Both architectures.** Binaries ship for linux-x64 and linux-arm64. Flag x64-only assumptions.
 - Config is env vars only; the README lists them.
+- **Comments and names.** Flag `///` doc comments in hand-written code (gRPC methods are documented in the `.proto` files) and private fields with a `_` prefix.
 
 ## Project-wide rules
 - PR titles are Conventional Commits (`feat: short description`), one line, at most 72 characters, no trailing period.

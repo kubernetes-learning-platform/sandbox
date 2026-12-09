@@ -2,10 +2,8 @@ using KubernetesLearning.V1;
 
 namespace KubernetesLearning.SandboxClient.Fakes;
 
-/// <summary>Small builders the fake scripts share.</summary>
 internal static class FakeTopology
 {
-    /// <summary>An edge, with its ID built as <c>&lt;type&gt;:&lt;from_id&gt;:&lt;to_id&gt;</c>.</summary>
     public static Edge Edge(EdgeType type, string fromId, string toId, EdgeState state = EdgeState.Ok) => new()
     {
         Id = EdgeId(type, fromId, toId),
@@ -19,7 +17,6 @@ internal static class FakeTopology
 
     public static Fact Fact(string key, string value) => new() { Key = key, Value = value };
 
-    /// <summary>Sets a fact's value, adding it at the end when the entity doesn't have it yet.</summary>
     public static void SetFact(Entity entity, string key, string value)
     {
         foreach (var fact in entity.Facts)

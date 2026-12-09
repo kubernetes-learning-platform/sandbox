@@ -5,15 +5,8 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace KubernetesLearning.SandboxClient;
 
-/// <summary>Registers SandboxClient in a service collection.</summary>
 public static class SandboxClientServiceCollectionExtensions
 {
-    /// <summary>
-    /// Registers the <see cref="ISandboxSessionFactory"/> that <c>Sandbox:Mode</c> (<c>Sandbox__Mode</c>) picks.
-    /// <c>Fake</c> plays the script named by <c>Sandbox:FakeScript</c>, or <c>steady</c> when it is empty, on the
-    /// registered <see cref="TimeProvider"/> or the system clock. <c>Real</c> isn't available yet.
-    /// </summary>
-    /// <exception cref="InvalidOperationException">The mode or the script is unknown, or the mode is <c>Real</c>.</exception>
     public static IServiceCollection AddSandboxClient(this IServiceCollection services, IConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(services);

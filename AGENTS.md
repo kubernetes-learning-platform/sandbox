@@ -72,6 +72,8 @@ CI (`.github/workflows/ci.yml`) reports `ci / .NET checks`, `Native AOT (linux-x
 - **Both architectures.** Binaries ship for linux-x64 and linux-arm64. No x64-only assumptions.
 - **Types and config.** Message types come from the `KubernetesLearning.Contracts` package, never hand-written. Config is env vars only; `README.md` lists them.
 - **Scripts** go in `scripts/`.
+- **Doc comments.** No XML doc comments (`///`) in hand-written code; the README documents the public API. gRPC methods are documented by their `rpc` comments in `contracts`' `.proto` files, which the generated base classes carry, so their C# overrides get none. In `api`, controller actions get a short `[EndpointSummary("...")]` instead. Generated code is left as generated.
+- **Field names.** Private fields are camelCase with no `_` prefix, from the shared `.editorconfig`. Use `this.` only where a parameter has the same name.
 
 ## Releases and dependencies
 
