@@ -215,7 +215,7 @@ No VMs run on your machine. For quick runs, start `envmgr` with `dotnet run` and
 
 ## Releases
 
-Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR title like `contracts`: `release.yml` calls `platform`'s `sandbox-release.yml`, and `platform`'s README has the version rules. A `docs`, `chore`, `ci` or `build(deps)` merge publishes nothing. Each release has:
+Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR title like `contracts`: `release.yml` calls `platform`'s `sandbox-release.yml`, and `platform`'s README has the version rules. A `docs`, `chore`, `ci` or `build` merge publishes nothing. Each release has:
 - the `vX.Y.Z` tag, made by CI
 - a GitHub Release with `harness-<rid>` (Native AOT), `envmgr-<rid>` and `sbx-<rid>` (self-contained single files) for **linux-x64 and linux-arm64**, and `SHA256SUMS`. Release files lose their executable bit, so the installer sets it.
 - `KubernetesLearning.SandboxClient` at the same version → GitHub Packages
