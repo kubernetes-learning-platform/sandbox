@@ -1,6 +1,6 @@
 using System.Reflection;
 
-namespace KubernetesLearning.Harness;
+namespace KubernetesLearning.Harness.Diagnostics;
 
 public static class HarnessVersion
 {

@@ -3,7 +3,7 @@ using KubernetesLearning.Harness.Handlers;
 using KubernetesLearning.Harness.Transport;
 using KubernetesLearning.V1;
 
-namespace KubernetesLearning.Harness;
+namespace KubernetesLearning.Harness.Hosting;
 
 public sealed class FrameRouter(ExecHandler exec)
 {

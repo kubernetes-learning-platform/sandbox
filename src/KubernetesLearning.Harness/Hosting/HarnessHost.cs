@@ -1,6 +1,6 @@
 using KubernetesLearning.Harness.Transport;
 
-namespace KubernetesLearning.Harness;
+namespace KubernetesLearning.Harness.Hosting;
 
 public sealed class HarnessHost(IHarnessTransport transport, FrameRouter router)
 {
