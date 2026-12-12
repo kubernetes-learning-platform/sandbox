@@ -1,1 +1,34 @@
+using System.Runtime.InteropServices;
+using KubernetesLearning.Harness;
+using KubernetesLearning.Harness.Handlers;
+using KubernetesLearning.Harness.Transport;
+
+using var stopping = new CancellationTokenSource();
+
+void Stop(PosixSignalContext context)
+{
+    context.Cancel = true;
+    stopping.Cancel();
+}
+
+using var interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Stop);
+using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Stop);
+
+HarnessSettings settings;
+try
+{
+    settings = HarnessSettings.Load(Environment.GetEnvironmentVariable, HarnessSettings.DefaultEnvFile);
+}
+catch (HarnessSettingsException exception)
+{
+    Log.Error(exception.Message);
+    return 2;
+}
+
+Log.Info($"harness {HarnessVersion.Current} for sandbox {settings.SandboxId}");
+var host = new HarnessHost(
+    new WebSocketTransport(settings, TimeProvider.System),
+    new FrameRouter(new ExecHandler(TimeProvider.System)));
+await host.RunAsync(stopping.Token);
+Log.Info("harness stopped");
 return 0;

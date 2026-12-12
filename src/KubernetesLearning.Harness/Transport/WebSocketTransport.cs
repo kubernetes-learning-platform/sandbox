@@ -1,0 +1,216 @@
+using System.Buffers;
+using System.Globalization;
+using System.Net.WebSockets;
+using System.Threading.Channels;
+using Google.Protobuf;
+using KubernetesLearning.V1;
+
+namespace KubernetesLearning.Harness.Transport;
+
+public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider time) : IHarnessTransport
+{
+    public const int MaxMessageBytes = 4 * 1024 * 1024;
+    public const int OutgoingCapacity = 256;
+
+    private const int ReceiveChunkBytes = 16 * 1024;
+    private static readonly TimeSpan keepAlive = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan stableAfter = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan closeTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(10);
+
+    private readonly Backoff backoff = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), Random.Shared);
+
+    public async Task RunAsync(Func<HarnessFrame, HarnessConnection, Task> onFrame, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(onFrame);
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            var uptime = await ConnectAndServeAsync(onFrame, cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (uptime >= stableAfter)
+            {
+                backoff.Reset();
+            }
+
+            var delay = backoff.Next();
+            Log.Info(string.Create(CultureInfo.InvariantCulture, $"redialing envmgr in {delay.TotalSeconds:0.0} s"));
+            try
+            {
+                await Task.Delay(delay, time, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task<TimeSpan> ConnectAndServeAsync(
+        Func<HarnessFrame, HarnessConnection, Task> onFrame,
+        CancellationToken cancellationToken)
+    {
+        using var socket = new ClientWebSocket();
+        socket.Options.KeepAliveInterval = keepAlive;
+        socket.Options.KeepAliveTimeout = keepAlive;
+        using var connectLimit = new CancellationTokenSource(connectTimeout, time);
+        using var connecting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, connectLimit.Token);
+        try
+        {
+            await socket.ConnectAsync(settings.Url, connecting.Token);
+            await SendFrameAsync(socket, HelloFrame(), connecting.Token);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return TimeSpan.Zero;
+        }
+        catch (OperationCanceledException)
+        {
+            Log.Warn($"envmgr at {settings.Url} didn't answer within {connectTimeout.TotalSeconds:0} s");
+            return TimeSpan.Zero;
+        }
+        catch (Exception exception) when (exception is WebSocketException or HttpRequestException or IOException)
+        {
+            Log.Warn($"couldn't connect to envmgr at {settings.Url}: {exception.Message}");
+            return TimeSpan.Zero;
+        }
+
+        Log.Info($"connected to envmgr at {settings.Url}");
+        var connectedAt = time.GetTimestamp();
+        using var closing = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var outgoing = Channel.CreateBounded<HarnessFrame>(new BoundedChannelOptions(OutgoingCapacity)
+        {
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.Wait,
+        });
+        var connection = new HarnessConnection(outgoing.Writer, closing.Token);
+
+        var sending = SendLoopAsync(socket, outgoing.Reader, closing.Token);
+        var receiving = ReceiveLoopAsync(socket, frame => onFrame(frame, connection), closing.Token);
+        var reason = await await Task.WhenAny(sending, receiving);
+
+        await closing.CancelAsync();
+        outgoing.Writer.TryComplete();
+        socket.Abort();
+        await Task.WhenAll(sending, receiving);
+
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            Log.Warn($"connection to envmgr ended: {reason}");
+        }
+
+        return time.GetElapsedTime(connectedAt);
+    }
+
+    private HarnessFrame HelloFrame() => new()
+    {
+        Hello = new Hello
+        {
+            SandboxId = settings.SandboxId,
+            Token = settings.Token,
+            HarnessVersion = HarnessVersion.Current,
+        },
+    };
+
+    private static async Task<string> SendLoopAsync(
+        WebSocket socket,
+        ChannelReader<HarnessFrame> outgoing,
+        CancellationToken closing)
+    {
+        try
+        {
+            await foreach (var frame in outgoing.ReadAllAsync(closing))
+            {
+                await SendFrameAsync(socket, frame, closing);
+            }
+
+            return "the send queue closed";
+        }
+        catch (OperationCanceledException)
+        {
+            return "closing";
+        }
+        catch (WebSocketException exception)
+        {
+            return $"sending failed: {exception.Message}";
+        }
+    }
+
+    private static async Task<string> ReceiveLoopAsync(
+        WebSocket socket,
+        Func<HarnessFrame, Task> onFrame,
+        CancellationToken closing)
+    {
+        var buffer = new ArrayBufferWriter<byte>(ReceiveChunkBytes);
+        try
+        {
+            while (true)
+            {
+                buffer.ResetWrittenCount();
+                ValueWebSocketReceiveResult result;
+                do
+                {
+                    result = await socket.ReceiveAsync(buffer.GetMemory(ReceiveChunkBytes), closing);
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        await CloseAsync(socket, WebSocketCloseStatus.NormalClosure, null);
+                        return $"envmgr closed it ({socket.CloseStatus} {socket.CloseStatusDescription})";
+                    }
+
+                    buffer.Advance(result.Count);
+                    if (buffer.WrittenCount > MaxMessageBytes)
+                    {
+                        await CloseAsync(socket, WebSocketCloseStatus.MessageTooBig, "Message too big");
+                        return "a message from envmgr was too big";
+                    }
+                }
+                while (!result.EndOfMessage);
+
+                if (result.MessageType != WebSocketMessageType.Binary)
+                {
+                    await CloseAsync(socket, WebSocketCloseStatus.InvalidMessageType, "Only binary frames");
+                    return "envmgr sent a text message";
+                }
+
+                HarnessFrame frame;
+                try
+                {
+                    frame = HarnessFrame.Parser.ParseFrom(buffer.WrittenSpan);
+                }
+                catch (InvalidProtocolBufferException)
+                {
+                    await CloseAsync(socket, WebSocketCloseStatus.InvalidPayloadData, "Not a HarnessFrame");
+                    return "envmgr sent something that isn't a HarnessFrame";
+                }
+
+                await onFrame(frame);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return "closing";
+        }
+        catch (WebSocketException exception)
+        {
+            return $"receiving failed: {exception.Message}";
+        }
+    }
+
+    private static async Task SendFrameAsync(WebSocket socket, HarnessFrame frame, CancellationToken cancellationToken) =>
+        await socket.SendAsync(frame.ToByteArray(), WebSocketMessageType.Binary, endOfMessage: true, cancellationToken);
+
+    private static async Task CloseAsync(WebSocket socket, WebSocketCloseStatus status, string? description)
+    {
+        using var timeout = new CancellationTokenSource(closeTimeout);
+        try
+        {
+            await socket.CloseOutputAsync(status, description, timeout.Token);
+        }
+        catch (Exception exception) when (exception is WebSocketException or OperationCanceledException)
+        {
+        }
+    }
+}

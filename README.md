@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** scaffolded. The four projects are empty and build in CI; there are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the `steady` fake (sandbox#7), and the harness has its connection and exec on the workstation (sandbox#8). `envmgr` and `sbx` are empty and build. There are no tests yet.
 
 ---
 
@@ -68,7 +68,7 @@ One service, `EnvironmentManagerService`, on a host address that only the stack 
 
 ## Harness
 
-One connection, one frame router:
+One connection, one frame router. Built so far: the connection and `Exec` on the workstation (sandbox#8). The rest of this list is planned.
 
 - **Connection:** reads `Harness__Url`, `Harness__SandboxId` and `Harness__Token` (from `/etc/kubernetes-learning/harness.env`, readable only by the `harness` user, or from env vars in the process provider), dials `envmgr`'s WebSocket endpoint and sends `Hello{sandboxId, token, version}`. One `HarnessFrame` per binary message.
 - **Handlers:** `Exec`, `Pty`, `File`, `Fault`, `Check`. `Exec` runs a command on the workstation, or on a node through `ssh <node>`. `Check` runs a scenario's `resource`, `http` and `command` checks inside the sandbox.
@@ -76,6 +76,36 @@ One connection, one frame router:
 - **Watchers:** Kubernetes (nodes, pods, deployments, replicasets, services, endpoints, ingresses, events, with more kinds added as scenarios need them) and Docker events for the node containers.
 - **Topology:** a normalized graph. A snapshot on connect and on every `SnapshotRequest`, then revisioned diffs.
 - **Traffic probe:** a probe pod curls a scenario's service, and the harness turns its logs into `TrafficSample` messages about once a second.
+
+### Harness settings
+
+| Setting | What it is |
+|---|---|
+| `Harness__Url` | `envmgr`'s harness endpoint, `ws://` or `wss://` |
+| `Harness__SandboxId` | The sandbox this harness belongs to |
+| `Harness__Token` | The sandbox's own token, sent in `Hello` and never logged |
+
+Environment variables win over `/etc/kubernetes-learning/harness.env`, which holds `KEY=VALUE` lines (`#` starts a comment, values may be quoted). If a setting is missing, the harness names it and exits with code 2. It logs one line per event to stderr. On SIGINT or SIGTERM it closes the connection, waits up to 5 s for its running commands to be killed, and exits.
+
+### The connection
+
+- One `HarnessFrame` per binary WebSocket message. A text message, a message that isn't a `HarnessFrame`, or one over 4 MiB closes the connection.
+- `Hello` is the first frame on every connection, with the version the release built in.
+- Connecting, including `Hello`, gives up after 10 s and counts as a failed attempt.
+- Keepalive: a ping after 20 s without anything from `envmgr`, and the connection is dropped if no pong comes back within 20 s.
+- After any drop, the harness redials with exponential backoff from 1 s, doubling to at most 30 s, with full jitter. The backoff resets only after a connection has stayed up for 30 s, so an `envmgr` that refuses the token is never hammered.
+- Only the send loop sends frames; the receive loop writes only close frames. Handlers send through the connection their request came in on, over a queue of 256 frames; when it's full, they wait. Frames the harness doesn't handle yet are logged and ignored.
+
+### Exec
+
+- Runs `argv` directly, with no shell, as the harness's own user, in `$HOME`, with the `Harness__*` variables removed from its environment. `stdin` is written, then closed.
+- `argv[0]` is looked up like a shell does: a name with a `/` relative to `$HOME`, any other name in the absolute directories of `PATH` only. Never in the harness's own folder or working directory.
+- Removing `Harness__*` is hygiene, not a boundary: commands run as the harness user, who can read the token. Which user runs the helper's commands is decided with the helper.
+- Streams stdout and stderr as `ExecOutput` chunks of up to 16 KiB, then sends `ExecExit` with the exit code and duration, always last. Several commands can run at once.
+- The default timeout is 60 s, and `ExecRequest.timeout` can set more than 0 and at most 60 minutes. On timeout, the whole process tree is killed.
+- If the process has exited but a background child still holds its output open, `ExecExit` follows after 2 s.
+- `ExecExit.error`: an empty `argv`, a timeout out of range, or a program that can't be found or started is `INVALID_ARGUMENT`; a timeout is `UNAVAILABLE` and retryable; a node target is `UNAVAILABLE` until sandbox#14; a failure inside the harness is `INTERNAL`, after the process tree is killed.
+- When the connection drops, every command started on it is killed and nothing more is sent for it. A request that arrives just as its connection closes isn't started.
 
 ## Providers
 
@@ -211,7 +241,7 @@ Set `GITHUB_PACKAGES_TOKEN` first (see [Packages](#packages)). Build with `dotne
 No VMs run on your machine. For quick runs, start `envmgr` with `dotnet run` and `Provider=Process`: the harness runs as a plain process and dials `envmgr` over WebSocket, as it does in a real sandbox, with no nodes. Real sandboxes run on the staging sandbox host, `oracle`, an arm64 Oracle Cloud VM, through the Sysbox provider; every release deploys there on its own (sandbox#11, [ADR 0006 §6](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0006-staging-and-infra-as-code.md#6-the-sysbox-sandboxes-move-to-oracle-decided-2026-12-08)). The QEMU path is tested later on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server with KVM.
 
 - envmgr settings are env vars only: `Provider=Sysbox|Qemu|Process`, `Grpc__Listen`, `Harness__Listen`, `RabbitMq__Url`, `Libvirt__Uri`, `Qemu__TemplateImage`, `Qemu__StoragePool`, `Sandbox__Subnet`, `Sandbox__MaxConcurrent`, `WarmPool__Size`, `StateDir`, `Sandbox__MaxLifetime`.
-- Harness settings: `Harness__Url`, `Harness__SandboxId`, `Harness__Token`.
+- Harness settings: `Harness__Url`, `Harness__SandboxId`, `Harness__Token`, as env vars or in `/etc/kubernetes-learning/harness.env` (see [Harness settings](#harness-settings)).
 
 ## Releases
 
