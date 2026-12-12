@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using KubernetesLearning.Harness;
+using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Handlers;
+using KubernetesLearning.Harness.Hosting;
 using KubernetesLearning.Harness.Transport;
 
 using var stopping = new CancellationTokenSource();

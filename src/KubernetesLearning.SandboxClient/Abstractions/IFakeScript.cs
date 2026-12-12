@@ -1,5 +1,3 @@
-using KubernetesLearning.V1;
-
 namespace KubernetesLearning.SandboxClient.Fakes.Scripts;
 
 internal interface IFakeScript

@@ -25,8 +25,8 @@ Providers: `SysboxProvider` (per session a Docker network, three node containers
 sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Queue/, Providers/{Sysbox,Qemu,Process}/, Lifecycle/
-│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Transport/, Handlers/, Faults/, Watch/, Topology/, Traffic/, Native/
-│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/; SandboxSession (sandbox#10)
+│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
+│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/; SandboxSession (sandbox#10)
 │   └── KubernetesLearning.Sbx/            # sbx, the dev CLI
 ├── tests/                                 # from Milestone 2 or 3: SandboxClient, EnvManager, Harness and Integration tests
 ├── images/
@@ -71,6 +71,7 @@ CI (`.github/workflows/ci.yml`) reports `ci / .NET checks`, `Native AOT (linux-x
 - **SandboxClient.** `api` sees only `ISandboxSession`, `ISandboxSessionFactory` and `AddSandboxClient`, and the README shows how it uses them. Adding a member is fine; changing or removing one breaks `api` and needs a `!` PR title. Frames go out as copies, never as objects the fake or the session keeps changing. The fake's UIDs come from the sandbox ID, and its edge IDs are `<type>:<from_id>:<to_id>` with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses`, which the harness's topology must match. A new fake script goes in `Fakes/Scripts/` and `FakeScripts`, and the README's table.
 - **Faults** go through the `FaultLedger` with their undo action. **Checks** stay cheap: they run in every sandbox every few seconds.
 - **Both architectures.** Binaries ship for linux-x64 and linux-arm64. No x64-only assumptions.
+- **Folders (Filip, 2026-12-12).** Inside every project, interfaces go in `Abstractions/`, data types (records, enums, event args, results) in `Models/`, exceptions in `Exceptions/` and extension-method classes in `Extensions/`, all at the project's root. Everything else lives in a feature folder, such as `Transport/`, `Handlers/` or `Fakes/`. One type per file, named after the type. A type's namespace is the project plus its feature (`KubernetesLearning.Harness.Transport`); the four kind folders never appear in a namespace, so moving a type into one changes no `using`. Nothing enforces it in CI, so keep to it by hand and in review.
 - **Types and config.** Message types come from the `KubernetesLearning.Contracts` package, never hand-written. Config is env vars only; `README.md` lists them.
 - **Scripts** go in `scripts/`.
 - **Doc comments.** No XML doc comments (`///`) in hand-written code; the README documents the public API. gRPC methods are documented by their `rpc` comments in `contracts`' `.proto` files, which the generated base classes carry, so their C# overrides get none. In `api`, controller actions get a short `[EndpointSummary("...")]` instead. Generated code is left as generated.

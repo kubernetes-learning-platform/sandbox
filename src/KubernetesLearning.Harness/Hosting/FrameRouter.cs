@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Handlers;
 using KubernetesLearning.Harness.Transport;
 using KubernetesLearning.V1;

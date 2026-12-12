@@ -195,8 +195,8 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Queue/, Providers/{Sysbox,Qemu,Process}/, Lifecycle/
-│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Transport/, Handlers/, Faults/, Watch/, Topology/, Traffic/, Native/
-│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/; SandboxSession (sandbox#10)
+│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
+│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/; SandboxSession (sandbox#10)
 │   └── KubernetesLearning.Sbx/            # sbx, the dev CLI
 ├── tests/                                 # from Milestone 2 or 3
 │   ├── SandboxClient.Tests/
@@ -219,6 +219,8 @@ sandbox/
 └── .github/workflows/                     # ci.yml (platform's dotnet-ci and the harness AOT publish), contracts-bump.yml and
                                            # lint-sync.yml (the update bot), release.yml (platform's sandbox-release)
 ```
+
+Inside every project, interfaces go in `Abstractions/`, data types (records, enums, event args, results) in `Models/`, exceptions in `Exceptions/` and extension-method classes in `Extensions/`, all at the project's root. Everything else lives in a feature folder, such as `Transport/`, `Handlers/` or `Fakes/`. One type per file, named after the type. A type's namespace is the project plus its feature (`KubernetesLearning.Harness.Transport`); the four kind folders never appear in a namespace, so moving a type into one changes no `using`.
 
 ## Packages
 

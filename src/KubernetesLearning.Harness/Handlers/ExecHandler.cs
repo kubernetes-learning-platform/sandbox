@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using Google.Protobuf;
+using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Transport;
 using KubernetesLearning.V1;
 using Duration = Google.Protobuf.WellKnownTypes.Duration;

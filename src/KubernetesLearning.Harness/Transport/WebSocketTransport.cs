@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net.WebSockets;
 using System.Threading.Channels;
 using Google.Protobuf;
+using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.Harness.Transport;
