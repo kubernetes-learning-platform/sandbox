@@ -54,4 +54,19 @@ jobs:
 
       - name: Run the harness
         run: |
-          "$RUNNER_TEMP/harness/harness"
+          set +e
+          "$RUNNER_TEMP/harness/harness" 2> "$RUNNER_TEMP/no-settings.log"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/no-settings.log"
+          test "$code" -eq 2
+          grep -q "Set Harness__Url" "$RUNNER_TEMP/no-settings.log"
+          Harness__Url=ws://127.0.0.1:9/harness Harness__SandboxId=ci Harness__Token=ci-token \
+            timeout --preserve-status --signal=TERM 5 "$RUNNER_TEMP/harness/harness" 2> "$RUNNER_TEMP/run.log"
+          cat "$RUNNER_TEMP/run.log"
+          grep -q "redialing envmgr" "$RUNNER_TEMP/run.log"
+          grep -q "harness stopped" "$RUNNER_TEMP/run.log"
+          if grep -q "ci-token" "$RUNNER_TEMP/run.log"; then
+            echo "The token reached the log."
+            exit 1
+          fi
