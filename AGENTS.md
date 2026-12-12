@@ -16,7 +16,7 @@ Everything that runs a sandbox for kubernetes-learning-platform, a live Kubernet
 Providers: `SysboxProvider` (per session a Docker network, three node containers and a workstation container, all under Sysbox; the staging sandbox host, `oracle`, now, and the course VM if it has no KVM), `QemuProvider` (a QEMU/libvirt VM per session with the nodes inside; the course VM if it has KVM, tested on a home Proxmox server) and `ProcessProvider` (the harness as a plain process, for tests and quick runs). Which one the course VM runs is OPEN until platform#6.
 
 - **Owner:** Filip.
-- **Status:** scaffolded (sandbox#1). `SandboxClient` has `ISandboxSession`, its factory, `AddSandboxClient` and the `steady` fake (sandbox#7); the other three projects are empty and build. There are no tests yet.
+- **Status:** in progress. `SandboxClient` has `ISandboxSession`, its factory, `AddSandboxClient` and the `steady` fake (sandbox#7); the harness has its connection and exec on the workstation (sandbox#8); `envmgr` and `sbx` are empty and build. There are no tests yet.
 - **Design:** `README.md` here, ARCHITECTURE §4.2, §4.3 and §10, and ADR 0003 and ADR 0004 in the `docs` repo. Where they disagree, the `docs` repo wins.
 
 ## Layout
@@ -25,8 +25,8 @@ Providers: `SysboxProvider` (per session a Docker network, three node containers
 sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Queue/, Providers/{Sysbox,Qemu,Process}/, Lifecycle/
-│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Transport/, Handlers/, Faults/, Watch/, Topology/, Traffic/, Native/
-│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/; SandboxSession (sandbox#10)
+│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
+│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/; SandboxSession (sandbox#10)
 │   └── KubernetesLearning.Sbx/            # sbx, the dev CLI
 ├── tests/                                 # from Milestone 2 or 3: SandboxClient, EnvManager, Harness and Integration tests
 ├── images/
@@ -63,7 +63,7 @@ CI (`.github/workflows/ci.yml`) reports `ci / .NET checks`, `Native AOT (linux-x
 - **AOT safety in the harness.** No reflection-based serialization: `System.Text.Json` uses source-generated contexts. No `dynamic`, no `Activator.CreateInstance` on unknown types, no `Assembly.Load`. Trim and AOT warnings are errors.
 - **Kubernetes watches.** `KubernetesClient.Aot` has no watch support and no kubeconfig loading. Watch through `kubectl get <kind> -A -w --output-watch-events -o json` subprocesses.
 - **Processes.** Never call `fork()` from .NET. PTYs use `openpty` through `LibraryImport` P/Invoke.
-- **Harness transport.** WebSocket only, for every provider. The first frame is `Hello{sandboxId, token, version}`, and `envmgr` rejects anything before a valid token. Keep the harness endpoint tiny: it runs on the VM host, next to the stack, and is the only address a sandbox can reach.
+- **Harness transport.** WebSocket only, for every provider. The first frame is `Hello{sandboxId, token, version}`, and `envmgr` rejects anything before a valid token. Keep the harness endpoint tiny: it runs on the VM host, next to the stack, and is the only address a sandbox can reach. In the harness, only the send loop writes to the socket while the connection runs (a close frame is written after it has stopped), and handlers send only through the `HarnessConnection` their request came in on, so nothing from a dropped connection reaches the next one. Commands run with no shell, `argv[0]` is resolved by the harness (never from its own folder or working directory), and they never see the `Harness__*` variables. The README's Harness section lists the timeouts and limits.
 - **Isolation.** No secrets or API keys enter a sandbox; it gets only its own one-time token. Nothing is downloaded at runtime: every image is baked into the template. Nodes and workstations run under Sysbox, never `--privileged`. The learner has no sudo and no Docker access on the workstation, and only the `harness` user can read the token (ADR 0004 §3).
 - **api link drops.** The `Connect` stream breaks whenever `envmgr` restarts. A dropped api stream must not close the harness connection, and a reattach triggers a `SnapshotRequest`.
 - **Work queue.** Manual acks, redeliveries handled idempotently by `requestId`, the result published before the ack, never more than `Sandbox__MaxConcurrent`. Only start and teardown use the queue; the harness never touches it.
@@ -71,6 +71,7 @@ CI (`.github/workflows/ci.yml`) reports `ci / .NET checks`, `Native AOT (linux-x
 - **SandboxClient.** `api` sees only `ISandboxSession`, `ISandboxSessionFactory` and `AddSandboxClient`, and the README shows how it uses them. Adding a member is fine; changing or removing one breaks `api` and needs a `!` PR title. Frames go out as copies, never as objects the fake or the session keeps changing. The fake's UIDs come from the sandbox ID, and its edge IDs are `<type>:<from_id>:<to_id>` with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses`, which the harness's topology must match. A new fake script goes in `Fakes/Scripts/` and `FakeScripts`, and the README's table.
 - **Faults** go through the `FaultLedger` with their undo action. **Checks** stay cheap: they run in every sandbox every few seconds.
 - **Both architectures.** Binaries ship for linux-x64 and linux-arm64. No x64-only assumptions.
+- **Folders (Filip, 2026-12-12).** Inside every project, interfaces go in `Abstractions/`, data types (records, enums, event args, results) in `Models/`, exceptions in `Exceptions/` and extension-method classes in `Extensions/`, all at the project's root. Everything else lives in a feature folder, such as `Transport/`, `Handlers/` or `Fakes/`. One type per file, named after the type. A type's namespace is the project plus its feature (`KubernetesLearning.Harness.Transport`); the four kind folders never appear in a namespace, so moving a type into one changes no `using`. Nothing enforces it in CI, so keep to it by hand and in review.
 - **Types and config.** Message types come from the `KubernetesLearning.Contracts` package, never hand-written. Config is env vars only; `README.md` lists them.
 - **Scripts** go in `scripts/`.
 - **Doc comments.** No XML doc comments (`///`) in hand-written code; the README documents the public API. gRPC methods are documented by their `rpc` comments in `contracts`' `.proto` files, which the generated base classes carry, so their C# overrides get none. In `api`, controller actions get a short `[EndpointSummary("...")]` instead. Generated code is left as generated.
