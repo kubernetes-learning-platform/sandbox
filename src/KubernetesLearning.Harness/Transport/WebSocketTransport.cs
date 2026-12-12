@@ -91,12 +91,23 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
 
         var sending = SendLoopAsync(socket, outgoing.Reader, closing.Token);
         var receiving = ReceiveLoopAsync(socket, frame => onFrame(frame, connection), closing.Token);
-        var reason = await await Task.WhenAny(sending, receiving);
+        var first = await Task.WhenAny(sending, receiving);
 
         await closing.CancelAsync();
         outgoing.Writer.TryComplete();
+        var reason = await sending;
+        if (first == receiving)
+        {
+            var received = await receiving;
+            reason = received.Reason;
+            if (received.Close is { } close)
+            {
+                await CloseAsync(socket, close, received.Description);
+            }
+        }
+
         socket.Abort();
-        await Task.WhenAll(sending, receiving);
+        await receiving;
 
         if (!cancellationToken.IsCancellationRequested)
         {
@@ -140,7 +151,7 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
         }
     }
 
-    private static async Task<string> ReceiveLoopAsync(
+    private static async Task<(string Reason, WebSocketCloseStatus? Close, string? Description)> ReceiveLoopAsync(
         WebSocket socket,
         Func<HarnessFrame, Task> onFrame,
         CancellationToken closing)
@@ -157,23 +168,20 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
                     result = await socket.ReceiveAsync(buffer.GetMemory(ReceiveChunkBytes), closing);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
-                        await CloseAsync(socket, WebSocketCloseStatus.NormalClosure, null);
-                        return $"envmgr closed it ({socket.CloseStatus} {socket.CloseStatusDescription})";
+                        return ($"envmgr closed it ({socket.CloseStatus} {socket.CloseStatusDescription})", WebSocketCloseStatus.NormalClosure, null);
                     }
 
                     buffer.Advance(result.Count);
                     if (buffer.WrittenCount > MaxMessageBytes)
                     {
-                        await CloseAsync(socket, WebSocketCloseStatus.MessageTooBig, "Message too big");
-                        return "a message from envmgr was too big";
+                        return ("a message from envmgr was too big", WebSocketCloseStatus.MessageTooBig, "Message too big");
                     }
                 }
                 while (!result.EndOfMessage);
 
                 if (result.MessageType != WebSocketMessageType.Binary)
                 {
-                    await CloseAsync(socket, WebSocketCloseStatus.InvalidMessageType, "Only binary frames");
-                    return "envmgr sent a text message";
+                    return ("envmgr sent a text message", WebSocketCloseStatus.InvalidMessageType, "Only binary frames");
                 }
 
                 HarnessFrame frame;
@@ -183,8 +191,7 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
                 }
                 catch (InvalidProtocolBufferException)
                 {
-                    await CloseAsync(socket, WebSocketCloseStatus.InvalidPayloadData, "Not a HarnessFrame");
-                    return "envmgr sent something that isn't a HarnessFrame";
+                    return ("envmgr sent something that isn't a HarnessFrame", WebSocketCloseStatus.InvalidPayloadData, "Not a HarnessFrame");
                 }
 
                 await onFrame(frame);
@@ -192,11 +199,11 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
         }
         catch (OperationCanceledException)
         {
-            return "closing";
+            return ("closing", null, null);
         }
         catch (WebSocketException exception)
         {
-            return $"receiving failed: {exception.Message}";
+            return ($"receiving failed: {exception.Message}", null, null);
         }
     }
 

@@ -94,7 +94,7 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 - Connecting, including `Hello`, gives up after 10 s and counts as a failed attempt.
 - Keepalive: a ping after 20 s without anything from `envmgr`, and the connection is dropped if no pong comes back within 20 s.
 - After any drop, the harness redials with exponential backoff from 1 s, doubling to at most 30 s, with full jitter. The backoff resets only after a connection has stayed up for 30 s, so an `envmgr` that refuses the token is never hammered.
-- Only the send loop sends frames; the receive loop writes only close frames. Handlers send through the connection their request came in on, over a queue of 256 frames; when it's full, they wait. Frames the harness doesn't handle yet are logged and ignored.
+- Only the send loop writes to the socket while the connection runs; a close frame is written after it has stopped. Handlers send through the connection their request came in on, over a queue of 256 frames; when it's full, they wait. Frames the harness doesn't handle yet are logged and ignored.
 
 ### Exec
 
@@ -102,9 +102,9 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 - `argv[0]` is looked up like a shell does: a name with a `/` relative to `$HOME`, any other name in the absolute directories of `PATH` only. Never in the harness's own folder or working directory.
 - Removing `Harness__*` is hygiene, not a boundary: commands run as the harness user, who can read the token. Which user runs the helper's commands is decided with the helper.
 - Streams stdout and stderr as `ExecOutput` chunks of up to 16 KiB, then sends `ExecExit` with the exit code and duration, always last. Several commands can run at once.
-- The default timeout is 60 s, and `ExecRequest.timeout` can set more than 0 and at most 60 minutes. On timeout, the whole process tree is killed.
+- Without `ExecRequest.timeout` the timeout is 60 s; when it's set, it must be more than 0 and at most 60 minutes. On timeout, the whole process tree is killed.
 - If the process has exited but a background child still holds its output open, `ExecExit` follows after 2 s.
-- `ExecExit.error`: an empty `argv`, a timeout out of range, or a program that can't be found or started is `INVALID_ARGUMENT`; a timeout is `UNAVAILABLE` and retryable; a node target is `UNAVAILABLE` until sandbox#14; a failure inside the harness is `INTERNAL`, after the process tree is killed.
+- `ExecExit.error`: a missing target, an empty `argv`, an argument with a NUL character, a timeout out of range, or a program that can't be found or started is `INVALID_ARGUMENT`; a timeout is `UNAVAILABLE` and retryable; a node target is `UNAVAILABLE` until sandbox#14; a failure inside the harness is `INTERNAL`, after the process tree is killed.
 - When the connection drops, every command started on it is killed and nothing more is sent for it. A request that arrives just as its connection closes isn't started.
 
 ## Providers

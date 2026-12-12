@@ -24,7 +24,14 @@ public sealed class ExecHandler(TimeProvider time)
         ArgumentNullException.ThrowIfNull(connection);
         var started = time.GetTimestamp();
 
-        if (request.Target?.MachineCase == Target.MachineOneofCase.Node)
+        if (request.Target is null || request.Target.MachineCase == Target.MachineOneofCase.None)
+        {
+            await SendFailureAsync(connection, request, started, ErrorCode.InvalidArgument,
+                "The command has no target.", retryable: false);
+            return;
+        }
+
+        if (request.Target.MachineCase == Target.MachineOneofCase.Node)
         {
             await SendFailureAsync(connection, request, started, ErrorCode.Unavailable,
                 "Commands on cluster nodes aren't supported yet.", retryable: false);
@@ -35,6 +42,13 @@ public sealed class ExecHandler(TimeProvider time)
         {
             await SendFailureAsync(connection, request, started, ErrorCode.InvalidArgument,
                 "The command is empty.", retryable: false);
+            return;
+        }
+
+        if (request.Argv.Any(argument => argument.Contains('\0', StringComparison.Ordinal)))
+        {
+            await SendFailureAsync(connection, request, started, ErrorCode.InvalidArgument,
+                "The command contains a NUL character.", retryable: false);
             return;
         }
 
@@ -67,7 +81,7 @@ public sealed class ExecHandler(TimeProvider time)
         {
             process.Start();
         }
-        catch (Win32Exception)
+        catch (Exception exception) when (exception is Win32Exception or ArgumentException or InvalidOperationException)
         {
             await SendFailureAsync(connection, request, started, ErrorCode.InvalidArgument,
                 $"Couldn't start {request.Argv[0]}.", retryable: false);
@@ -175,12 +189,7 @@ public sealed class ExecHandler(TimeProvider time)
             return false;
         }
 
-        if (value == TimeSpan.Zero)
-        {
-            return true;
-        }
-
-        if (value < TimeSpan.Zero || value > MaxTimeout)
+        if (value <= TimeSpan.Zero || value > MaxTimeout)
         {
             return false;
         }
