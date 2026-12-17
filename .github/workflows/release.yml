@@ -1,6 +1,6 @@
 name: release
 
-# Publishes a release for a feat or fix merge to main; the commit subject picks the version.
+# Publishes a release for a feat or fix merge to main, then has infra deploy it to staging.
 on:
   push:
     branches: [main]
@@ -17,3 +17,31 @@ jobs:
       contents: write
       packages: write
     uses: kubernetes-learning-platform/platform/.github/workflows/sandbox-release.yml@main
+
+  deploy:
+    name: Deploy to staging
+    needs: release
+    if: needs.release.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Create the update bot's token
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.UPDATE_BOT_APP_ID }}
+          private-key: ${{ secrets.UPDATE_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: infra
+          permission-contents: write
+
+      - name: Send sandbox-release to infra
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          jq -n --arg version "$VERSION" '{event_type: "sandbox-release", client_payload: {version: $version}}' |
+            gh api "repos/$OWNER/infra/dispatches" --input - --silent
+          echo "Sent sandbox-release $VERSION to infra"
