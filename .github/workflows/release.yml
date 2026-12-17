@@ -18,9 +18,22 @@ jobs:
       packages: write
     uses: kubernetes-learning-platform/platform/.github/workflows/sandbox-release.yml@main
 
+  node-image:
+    name: Node image
+    needs: release
+    if: needs.release.outputs.version != ''
+    permissions:
+      contents: read
+      packages: write
+    uses: kubernetes-learning-platform/platform/.github/workflows/container-publish.yml@main
+    with:
+      image: sandbox-node
+      context: images/node
+      version: ${{ needs.release.outputs.version }}
+
   deploy:
     name: Deploy to staging
-    needs: release
+    needs: [release, node-image]
     if: needs.release.outputs.version != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5

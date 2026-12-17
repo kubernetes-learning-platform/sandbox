@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), and `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10). There are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), and `images/node/` has the node image (sandbox#12). There are no tests yet.
 
 ---
 
@@ -178,6 +178,28 @@ Every provider uses the same harness WebSocket endpoint, `Hello` handshake and o
 | `ProcessProvider` | Quick local runs, and tests later | The harness as a child process of `envmgr`, with no nodes |
 
 Which one the course VM runs depends on nested virtualization (OPEN until platform#6).
+
+### The node image
+
+`images/node/` is the node machine from ADR 0004 §1, the same on every provider: Ubuntu 24.04 with systemd as init, openssh-server, and k3s with its airgap images inside, so a cluster starts with nothing pulled from the internet. It runs only under Sysbox, never `--privileged`.
+
+- **Role by hostname:** the node named `cp` runs the `k3s` server unit; any other hostname runs `k3s-agent` and joins `https://cp:6443`. Each node's Kubernetes name is its hostname, so a sandbox's nodes are `cp`, `w1` and `w2`.
+- **What a provider mounts, read-only:** `/etc/kubelab/cluster-token`, the cluster's join token, made for each sandbox, and `/etc/kubelab/ssh/`, which holds one authorized-keys file per user, named after the user. Sysbox maps the host's owners into the node, so both must be owned by root on the host and not writable by group or others, or `sshd` refuses the keys. The image holds no secret: it's public.
+- **Users:** `learner` and `harness`, both with passwordless sudo. SSH accepts keys only: no passwords and no root login. Each node makes its own SSH host keys at first boot.
+- **k3s:** v1.37.4+k3s1, k3s's stable channel on 2026-12-17. The Dockerfile pins the version and the SHA-256 of the binary and the airgap tarball for each architecture. The tarball lives in `/opt/kubelab/` and is linked into k3s's import folder before k3s starts, because Sysbox mounts its own volume over `/var/lib/rancher/k3s`. k3s's bundled extras (CoreDNS, Traefik, the local-path provisioner, the metrics server and ServiceLB) are left on; their images are in the tarball.
+- **Build:** `scripts/build-node-image.sh` builds it for this machine's architecture, or another with `--platform`, as `kubelab/node:dev` (`--tag` changes it). A release publishes `ghcr.io/kubernetes-learning-platform/sandbox-node` for linux/amd64 and linux/arm64 through `platform`'s `container-publish.yml`, tagged `vX.Y.Z` and with the commit SHA. The image is public (Filip, 2026-12-17), so a host pulls it without logging in.
+
+**Checked on the staging sandbox host** (2026-12-17, risk 14 in ARCHITECTURE §10): three nodes under `sysbox-runc` on `oracle`'s arm64 7.0 kernel, on a network from the sandbox pool, which has no route out. systemd reaches `running` with no failed units. All three nodes are Ready about 40 s after start, and CoreDNS, Traefik, the metrics server and the local-path provisioner run, every image "already present on machine", with nothing pulled. SSH as `learner` with a key works, while passwords and root are refused. `sudo systemctl stop k3s-agent` on `w1` makes it NotReady after about 50 s, and starting it again makes it Ready within 15 s. A restarted `cp` comes back with the cluster intact.
+
+To try three nodes by hand on a Sysbox host, with `cluster-token` and `ssh/` in the current folder:
+
+```bash
+docker network create kl-try && for n in cp w1 w2; do docker run -d --runtime=sysbox-runc --name "kl-try-$n" --hostname "$n" --network kl-try --network-alias "$n" -v "$PWD/cluster-token:/etc/kubelab/cluster-token:ro" -v "$PWD/ssh:/etc/kubelab/ssh:ro" kubelab/node:dev; done
+```
+
+```bash
+docker exec kl-try-cp k3s kubectl get nodes
+```
 
 ### The process provider
 
@@ -363,7 +385,7 @@ Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR
 - the `vX.Y.Z` tag, made by CI
 - a GitHub Release with `harness-<rid>` (Native AOT), `envmgr-<rid>` and `sbx-<rid>` (self-contained single files) for **linux-x64 and linux-arm64**, and `SHA256SUMS`. Release files lose their executable bit, so the installer sets it.
 - `KubernetesLearning.SandboxClient` at the same version → GitHub Packages
-- from sandbox#12 and #13, the node and workstation images → GHCR; later the scenario images (`demo-web`, `traffic-probe`), multi-arch
+- the node image, `ghcr.io/kubernetes-learning-platform/sandbox-node:vX.Y.Z`, for linux/amd64 and linux/arm64 (see [The node image](#the-node-image)); the workstation image follows with sandbox#13, and later the scenario images (`demo-web`, `traffic-probe`)
 
 After a release, `release.yml` sends a `sandbox-release` dispatch with the version to the private `infra` repo, with the update bot App's token, and `infra`'s `deploy-sandbox.yml` installs that release's `envmgr`, `sbx` and harness on the staging sandbox host, `oracle`, for its architecture (infra#3).
 
@@ -379,7 +401,7 @@ Most of the [technical risks](https://github.com/kubernetes-learning-platform/do
 - The `api` link breaks whenever `envmgr` restarts. The relay must keep the harness connection open through a drop and resend a full snapshot on reattach. Build this in Milestone 1, not as polish.
 - `envmgr` runs on the VM host, next to the stack, and is the only thing a sandbox can reach. Keep the harness endpoint tiny: token check, then frames.
 - Scenario checks run real commands in every sandbox every few seconds, so each one must stay cheap.
-- Nested virtualization on the course VM is unknown. Without it, the Sysbox provider runs there, and sandboxes share the kernel with the stack. Sysbox running nodes with systemd, sshd and k3s gets checked first (sandbox#12).
+- Nested virtualization on the course VM is unknown. Without it, the Sysbox provider runs there, and sandboxes share the kernel with the stack. Sysbox running nodes with systemd, sshd and k3s was checked first, on the staging sandbox host's arm64 7.0 kernel, and works (sandbox#12, see [The node image](#the-node-image)).
 
 ## Further reading
 
