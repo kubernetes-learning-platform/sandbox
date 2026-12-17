@@ -1,0 +1,411 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Threading.Channels;
+using Google.Protobuf;
+using Grpc.Core;
+using KubernetesLearning.V1;
+
+namespace KubernetesLearning.SandboxClient.Real;
+
+public sealed class SandboxSession : ISandboxSession
+{
+    public const int OutgoingCapacity = 256;
+    public static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan ReplyLimit = TimeSpan.FromSeconds(90);
+
+    private static readonly TimeSpan stableAfter = TimeSpan.FromSeconds(30);
+
+    private readonly EnvironmentManagerClient client;
+    private readonly TimeProvider time;
+    private readonly Channel<HarnessFrame> frames =
+        Channel.CreateUnbounded<HarnessFrame>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly ConcurrentDictionary<string, PendingExec> pending = new(StringComparer.Ordinal);
+    private readonly Lock gate = new();
+    private readonly CancellationTokenSource stopping = new();
+    private readonly TaskCompletionSource firstAttempt = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Backoff backoff = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), Random.Shared);
+    private readonly Task run;
+    private ChannelWriter<HarnessFrame>? outgoing;
+    private SandboxLink link = SandboxLink.Reconnecting;
+    private uint reconnectAttempt;
+    private string downReason = "The link to the sandbox isn't up yet.";
+    private Error? gone;
+    private bool snapshotPending = true;
+    private DateTimeOffset? lastStateAt;
+    private int disposed;
+
+    public SandboxSession(string sandboxId, EnvironmentManagerClient client, TimeProvider? time = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        ArgumentNullException.ThrowIfNull(client);
+        SandboxId = sandboxId;
+        this.client = client;
+        this.time = time ?? TimeProvider.System;
+        run = Task.Run(() => RunAsync(stopping.Token));
+    }
+
+    public string SandboxId { get; }
+
+    public IAsyncEnumerable<HarnessFrame> State => frames.Reader.ReadAllAsync();
+
+    public SandboxLink Link
+    {
+        get
+        {
+            lock (gate)
+            {
+                return link;
+            }
+        }
+    }
+
+    public event EventHandler<LinkChangedEventArgs>? LinkChanged;
+
+    public async Task<ExecResult> ExecAsync(Target target, IReadOnlyList<string> argv, Actor actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(argv);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var request = new ExecRequest { RequestId = Guid.NewGuid().ToString(), Target = target.Clone(), Actor = actor };
+        request.Argv.AddRange(argv);
+        if (actor == Actor.Unspecified)
+        {
+            return Failed(request.RequestId, Fail(ErrorCode.InvalidArgument, "The command has no actor."));
+        }
+
+        var exec = new PendingExec(request.RequestId);
+        ChannelWriter<HarnessFrame> writer;
+        lock (gate)
+        {
+            if (gone is not null)
+            {
+                return Failed(request.RequestId, gone);
+            }
+
+            if (link != SandboxLink.Live || outgoing is null)
+            {
+                return Failed(request.RequestId, Fail(ErrorCode.Unavailable, downReason, retryable: true));
+            }
+
+            writer = outgoing;
+            pending[request.RequestId] = exec;
+        }
+
+        try
+        {
+            try
+            {
+                await writer.WriteAsync(new HarnessFrame { Exec = request }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (ChannelClosedException)
+            {
+                return Failed(request.RequestId, Fail(ErrorCode.Unavailable, "The link to the sandbox dropped before the command was sent.", retryable: true));
+            }
+
+            try
+            {
+                return await exec.Result.WaitAsync(ReplyLimit, time, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return Failed(request.RequestId, Fail(
+                    ErrorCode.Unavailable,
+                    string.Create(CultureInfo.InvariantCulture, $"The sandbox didn't answer within {ReplyLimit.TotalSeconds:0} s. The command may have run."),
+                    retryable: true));
+            }
+        }
+        finally
+        {
+            pending.TryRemove(new KeyValuePair<string, PendingExec>(request.RequestId, exec));
+        }
+    }
+
+    public async Task RequestSnapshotAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        ChannelWriter<HarnessFrame> writer;
+        lock (gate)
+        {
+            if (link != SandboxLink.Live || outgoing is null)
+            {
+                return;
+            }
+
+            writer = outgoing;
+            snapshotPending = true;
+        }
+
+        try
+        {
+            await writer.WriteAsync(new HarnessFrame { SnapshotRequest = new SnapshotRequest() }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException)
+        {
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await stopping.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            await run.ConfigureAwait(false);
+        }
+        finally
+        {
+            frames.Writer.TryComplete();
+            FailPending(Fail(ErrorCode.Unavailable, "The session was closed.", retryable: true));
+            stopping.Dispose();
+        }
+    }
+
+    internal Task WaitForFirstAttemptAsync(CancellationToken cancellationToken) => firstAttempt.Task.WaitAsync(cancellationToken);
+
+    private async Task RunAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var uptime = await ConnectAndServeAsync(cancellationToken).ConfigureAwait(false);
+                firstAttempt.TrySetResult();
+                if (Volatile.Read(ref gone) is not null)
+                {
+                    return;
+                }
+
+                if (uptime >= stableAfter)
+                {
+                    backoff.Reset();
+                }
+
+                await Task.Delay(backoff.Next(), time, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            firstAttempt.TrySetResult();
+        }
+    }
+
+    private async Task<TimeSpan> ConnectAndServeAsync(CancellationToken cancellationToken)
+    {
+        using var connection = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var call = client.Connect(SandboxId, connection.Token);
+        try
+        {
+            await call.ResponseHeadersAsync.WaitAsync(ConnectLimit, time, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException exception)
+        {
+            Down(exception, cancellationToken);
+            return TimeSpan.Zero;
+        }
+        catch (TimeoutException)
+        {
+            Down(string.Create(CultureInfo.InvariantCulture, $"envmgr at {client.Host} didn't answer within {ConnectLimit.TotalSeconds:0} s."), cancellationToken);
+            return TimeSpan.Zero;
+        }
+
+        var connectedAt = time.GetTimestamp();
+        var queue = Channel.CreateBounded<HarnessFrame>(
+            new BoundedChannelOptions(OutgoingCapacity) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
+        LinkChangedEventArgs live;
+        lock (gate)
+        {
+            outgoing = queue.Writer;
+            snapshotPending = true;
+            link = SandboxLink.Live;
+            reconnectAttempt = 0;
+            live = new LinkChangedEventArgs(link, 0, lastStateAt);
+        }
+
+        LinkChanged?.Invoke(this, live);
+        firstAttempt.TrySetResult();
+        var sending = SendLoopAsync(call.RequestStream, queue.Reader, connection.Token);
+        var receiving = ReceiveLoopAsync(call.ResponseStream, connection.Token);
+        await Task.WhenAny(sending, receiving).ConfigureAwait(false);
+
+        lock (gate)
+        {
+            outgoing = null;
+        }
+
+        queue.Writer.TryComplete();
+        await connection.CancelAsync().ConfigureAwait(false);
+        await sending.ConfigureAwait(false);
+        var failure = await receiving.ConfigureAwait(false);
+        if (failure is null)
+        {
+            Down("envmgr ended the Connect stream.", cancellationToken);
+        }
+        else
+        {
+            Down(failure, cancellationToken);
+        }
+
+        return time.GetElapsedTime(connectedAt);
+    }
+
+    private static async Task SendLoopAsync(
+        IClientStreamWriter<ConnectRequest> requests,
+        ChannelReader<HarnessFrame> queue,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var frame in queue.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await requests.WriteAsync(new ConnectRequest { Frame = frame }, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or RpcException or InvalidOperationException or IOException)
+        {
+        }
+    }
+
+    private async Task<RpcException?> ReceiveLoopAsync(IAsyncStreamReader<ConnectResponse> responses, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await responses.MoveNext(cancellationToken).ConfigureAwait(false))
+            {
+                if (responses.Current.Frame is { } frame)
+                {
+                    Dispatch(frame);
+                }
+            }
+
+            return null;
+        }
+        catch (RpcException exception)
+        {
+            return exception;
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or IOException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private void Dispatch(HarnessFrame frame)
+    {
+        switch (frame.BodyCase)
+        {
+            case HarnessFrame.BodyOneofCase.ExecOutput:
+                if (pending.TryGetValue(frame.ExecOutput.RequestId, out var running))
+                {
+                    running.Append(frame.ExecOutput);
+                }
+
+                break;
+            case HarnessFrame.BodyOneofCase.ExecExit:
+                if (pending.TryRemove(frame.ExecExit.RequestId, out var finished))
+                {
+                    finished.Complete(frame.ExecExit);
+                }
+
+                break;
+            case HarnessFrame.BodyOneofCase.Snapshot:
+                lock (gate)
+                {
+                    snapshotPending = false;
+                    Push(frame);
+                }
+
+                break;
+            case HarnessFrame.BodyOneofCase.Diff or HarnessFrame.BodyOneofCase.ClusterEvent:
+                lock (gate)
+                {
+                    if (!snapshotPending)
+                    {
+                        Push(frame);
+                    }
+                }
+
+                break;
+            case HarnessFrame.BodyOneofCase.ClusterStatus:
+                lock (gate)
+                {
+                    Push(frame);
+                }
+
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void Push(HarnessFrame frame)
+    {
+        if (frames.Writer.TryWrite(frame))
+        {
+            lastStateAt = time.GetUtcNow();
+        }
+    }
+
+    private void Down(RpcException exception, CancellationToken cancellationToken)
+    {
+        Down($"{exception.StatusCode}: {exception.Status.Detail}", cancellationToken);
+        if (exception.StatusCode is not (StatusCode.NotFound or StatusCode.InvalidArgument))
+        {
+            return;
+        }
+
+        var error = Fail(
+            exception.StatusCode == StatusCode.NotFound ? ErrorCode.NotFound : ErrorCode.InvalidArgument,
+            exception.Status.Detail);
+        lock (gate)
+        {
+            gone = error;
+            downReason = error.Message;
+        }
+
+        FailPending(error);
+        frames.Writer.TryComplete();
+    }
+
+    private void Down(string reason, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        LinkChangedEventArgs changed;
+        lock (gate)
+        {
+            downReason = $"The link to the sandbox is down: {reason}";
+            link = SandboxLink.Reconnecting;
+            reconnectAttempt++;
+            changed = new LinkChangedEventArgs(link, reconnectAttempt, lastStateAt);
+        }
+
+        LinkChanged?.Invoke(this, changed);
+    }
+
+    private void FailPending(Error error)
+    {
+        foreach (var exec in pending.Values)
+        {
+            exec.Fail(error);
+        }
+    }
+
+    private static ExecResult Failed(string requestId, Error error) =>
+        new(ByteString.Empty, ByteString.Empty, new ExecExit { RequestId = requestId, Error = error.Clone() });
+
+    private static Error Fail(ErrorCode code, string message, bool retryable = false) =>
+        new() { Code = code, Message = message, Retryable = retryable };
+}
