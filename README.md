@@ -333,7 +333,26 @@ No VMs run on your machine. For quick runs, start `envmgr` with `Provider=Proces
 Provider=Process Process__HarnessPath=src/KubernetesLearning.Harness/bin/Debug/net10.0/harness StateDir="$TMPDIR/envmgr" dotnet run --project src/KubernetesLearning.EnvManager
 ```
 
-Then drive it with `sbx` from another terminal, as the [sbx](#sbx) section shows. Real sandboxes run on the staging sandbox host, `oracle`, an arm64 Oracle Cloud VM, through the Sysbox provider; every release deploys there on its own (sandbox#11, [ADR 0006 §6](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0006-staging-and-infra-as-code.md#6-the-sysbox-sandboxes-move-to-oracle-decided-2026-12-08)). The QEMU path is tested later on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server with KVM.
+Then drive it with `sbx` from another terminal, as the [sbx](#sbx) section shows.
+
+### The dev loop
+
+1. **On your own machine:** build, start `envmgr` on the process provider as above, and drive it with `sbx`. It needs no VM and no Docker. `api` and `web` don't need any of this: they run on the fake.
+2. **Merge to `main`:** a `feat` or `fix` merge publishes a release (see [Releases](#releases)). Only released versions reach the staging sandbox host, because servers only install what CI built.
+3. **On the staging sandbox host:** a few minutes later the release runs on `oracle`, an arm64 Oracle Cloud VM ([ADR 0006 §6](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0006-staging-and-infra-as-code.md#6-the-sysbox-sandboxes-move-to-oracle-decided-2026-12-08)). `infra`'s `deploy-sandbox.yml` installs it, restarts `envmgr` and checks it with `sbx list`, or puts the previous release back. `sbx` is on the path there and talks to `envmgr` on `127.0.0.1:7070`, and `journalctl -u envmgr` has the log:
+
+   ```bash
+   ssh oracle sbx list
+   ```
+
+   Until the Sysbox provider exists (sandbox#15), `oracle`'s `envmgr` runs `Provider=Process` too, so its sandboxes are harness processes with no nodes. From then on, each one is a set of Sysbox containers with `cp`, `w1`, `w2` and a workstation.
+4. **Redeploy or go back:** run `deploy-sandbox.yml` in `infra` by hand with a version, from the Actions tab or with `gh`:
+
+   ```bash
+   gh workflow run deploy-sandbox.yml -R kubernetes-learning-platform/infra -f version=X.Y.Z
+   ```
+
+The QEMU path is tested later on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server with KVM.
 
 - envmgr settings are env vars only: `Provider`, `Grpc__Listen`, `Harness__Listen`, `Sandbox__MaxConcurrent`, `StateDir` and `Process__HarnessPath` (see [envmgr settings](#envmgr-settings)).
 - Harness settings: `Harness__Url`, `Harness__SandboxId`, `Harness__Token`, as env vars or in `/etc/kubernetes-learning/harness.env` (see [Harness settings](#harness-settings)).
