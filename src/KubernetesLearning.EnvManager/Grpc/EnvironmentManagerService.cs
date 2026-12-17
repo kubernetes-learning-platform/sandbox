@@ -105,7 +105,12 @@ public sealed class EnvironmentManagerService(
         }
 
         var entry = registry.Find(sandboxId) ?? throw NotFound(sandboxId);
-        await relay.RunApiAsync(entry, requestStream, responseStream, context.CancellationToken);
+        await relay.RunApiAsync(
+            entry,
+            requestStream,
+            responseStream,
+            () => context.WriteResponseHeadersAsync(new Metadata()),
+            context.CancellationToken);
     }
 
     private SandboxEntry Existing(string sandboxId)

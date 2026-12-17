@@ -63,11 +63,13 @@ public sealed partial class HarnessRelay(SandboxRegistry registry, IHostApplicat
         SandboxEntry entry,
         IAsyncStreamReader<ConnectRequest> requests,
         IServerStreamWriter<ConnectResponse> responses,
+        Func<Task> attached,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(entry);
         ArgumentNullException.ThrowIfNull(requests);
         ArgumentNullException.ThrowIfNull(responses);
+        ArgumentNullException.ThrowIfNull(attached);
 
         var link = entry.Link;
         using var attachment = link.AttachApi();
@@ -83,6 +85,7 @@ public sealed partial class HarnessRelay(SandboxRegistry registry, IHostApplicat
                 LogDropped(logger, dropped, entry.Id);
             }
 
+            await attached();
             LogApiAttached(logger, entry.Id);
             var reading = ReadFromApiAsync(link, requests, attachment.Reattach, stop);
             try

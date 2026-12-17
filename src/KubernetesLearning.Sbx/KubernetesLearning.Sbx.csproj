@@ -11,4 +11,8 @@
     <PackageReference Include="KubernetesLearning.Contracts" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="../KubernetesLearning.SandboxClient/KubernetesLearning.SandboxClient.csproj" />
+  </ItemGroup>
+
 </Project>

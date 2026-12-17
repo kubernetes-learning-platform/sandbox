@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8), and `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9). `sbx` is empty and builds. There are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), and `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10). There are no tests yet.
 
 ---
 
@@ -49,11 +49,11 @@ One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that
 
 | Method | Purpose |
 |---|---|
-| `CreateSandbox` | Creates a sandbox and returns it, `BOOTING`. At `Sandbox__MaxConcurrent` it fails with `RESOURCE_EXHAUSTED`. Later it takes one from the warm pool. Used by the `sbx` dev CLI; `api` goes through the work queue. |
+| `CreateSandbox` | Creates a sandbox and returns it, `BOOTING`. At `Sandbox__MaxConcurrent` it fails with `RESOURCE_EXHAUSTED`. Used by the `sbx` dev CLI; `api` goes through the work queue. |
 | `DestroySandbox` | Closes the sandbox's harness connection and `Connect` stream, has the provider delete the sandbox, then deletes its state file and with it the token. |
 | `GetSandbox` / `ListSandboxes` | The sandbox's phase, its nodes and its `host`, which is `http://` and `Grpc__Listen`. `ListSandboxes` is for debugging and the demo. |
 | `WatchSandbox` | The current status, then every change. The stream ends when the sandbox is gone. |
-| `Connect` | Bidirectional `HarnessFrame` stream that `envmgr` relays to and from the harness. The sandbox is named in the `sandbox-id` metadata header. |
+| `Connect` | Bidirectional `HarnessFrame` stream that `envmgr` relays to and from the harness. The sandbox is named in the `sandbox-id` metadata header. Its response headers come once the stream is attached, so a client knows when it's live. |
 
 - Sandbox IDs are 12 lowercase hex characters. Any other ID is `INVALID_ARGUMENT`, and an unknown one `NOT_FOUND`.
 - A sandbox is `BOOTING` until it's ready: one with no nodes (the process provider) once its harness connects, one with nodes when its harness reports `ClusterStatus` `READY`. It's `FAILED` when the harness reports `FAILED` or when the sandbox stops on its own, such as its harness process exiting. `DESTROYING` lasts until the provider has deleted it. `IN_USE` comes with the work queue.
@@ -149,6 +149,24 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 - `ExecExit.error`: a missing target, an empty `argv`, an argument with a NUL character, a timeout out of range, or a program that can't be found or started is `INVALID_ARGUMENT`; a timeout is `UNAVAILABLE` and retryable; a node target is `UNAVAILABLE` until sandbox#14; a failure inside the harness is `INTERNAL`, after the process tree is killed.
 - When the connection drops, every command started on it is killed and nothing more is sent for it. A request that arrives just as its connection closes isn't started.
 
+## sbx
+
+The dev CLI for `envmgr`. It calls the gRPC service on `--host`, `http://127.0.0.1:7070` by default, and runs commands through `SandboxSession`, as `api` will.
+
+```bash
+dotnet run --project src/KubernetesLearning.Sbx -- create
+```
+
+| Command | What it does |
+|---|---|
+| `sbx create` | Creates a sandbox and prints its ID |
+| `sbx list` | The sandboxes, with their phase, creation time and nodes |
+| `sbx watch <id>` | Prints each status change until the sandbox is destroyed |
+| `sbx exec <id> [--node <name>] [--every <seconds>] [--] <command> [<args>...]` | Runs the command on the workstation, or on a node with `--node`, prints its stdout and stderr, and exits with its exit code. With `--every`, it runs the command again every few seconds on one session until Ctrl-C, and prints the link's changes, which shows a redial at work. |
+| `sbx destroy <id>` | Destroys a sandbox |
+
+The command runs with no shell, so quote a pipeline as `/bin/sh -c '...'`. `sbx exec` ends its `Connect` stream once it has the `ExecExit`. Exit codes: 2 for a usage error, 125 when `envmgr` or the sandbox reports an error, 130 after Ctrl-C, otherwise the command's own.
+
 ## Providers
 
 Every provider uses the same harness WebSocket endpoint, `Hello` handshake and one-time token. There is no vsock. The nodes are the same on every path: Sysbox system containers from `images/node/` ([ADR 0004](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0004-node-machines-in-the-sandbox.md)).
@@ -218,10 +236,21 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 
 | Setting (in `api`) | Values |
 |---|---|
-| `Sandbox__Mode` | `Fake`, or `Real` once `SandboxSession` exists (sandbox#10). Anything else fails at startup. |
+| `Sandbox__Mode` | `Fake` or `Real`. Anything else fails at startup. Real mode needs the sandbox's `host` in `OpenAsync`, the `http://` address of its `envmgr`. |
 | `Sandbox__FakeScript` | `steady`, the default, or `rollout`, `crashloop` or `node-down` ([The fake](#the-fake)). |
 
 `AddSandboxClient` uses the `TimeProvider` registered in `api`, or the system clock. Tests can skip it and create `new FakeSandboxSession(id, "steady", fakeTimeProvider)` directly.
+
+### The real session
+
+`SandboxSession` (`Sandbox__Mode=Real`) runs one `Connect` stream to the sandbox's `envmgr`, through `EnvironmentManagerClient`, which also wraps the other RPCs for `sbx`. `SandboxSessionFactory` keeps one gRPC channel per host.
+
+- `OpenAsync` returns once the first dial has connected or failed, at most 10 s, so `Link` is already `Live` or `Reconnecting`. A dial counts as connected when `envmgr` sends the stream's response headers.
+- After a drop, it redials with exponential backoff from 1 s, doubling to at most 30 s, with full jitter, reset after a connection has stayed up for 30 s. Every failed dial raises `LinkChanged` with the next `ReconnectAttempt`, and every reattach raises it with `Live`. A stream that another `Connect` replaced (`ABORTED`) redials too, so after a short `sbx exec` against a sandbox that `api` holds, `api`'s session takes the stream back.
+- When `envmgr` says the sandbox doesn't exist (`NOT_FOUND`, or `INVALID_ARGUMENT` for a malformed ID), it stops redialing: `State` ends, and every exec, waiting or new, fails with that error.
+- Exec replies are matched by `request_id`. A command that's running when the link drops keeps waiting, because `envmgr` keeps the harness's replies until the stream is back. Without a reply within 90 s, the 60 s default timeout plus a margin, it fails with a retryable `UNAVAILABLE` that says the command may have run. A new exec while the link is down fails at once with a retryable `UNAVAILABLE` and the reason.
+- `State` gets `TopologySnapshot`, `TopologyDiff`, `ClusterEvent` and `ClusterStatus`. Diffs and events are dropped after each (re)connect and after `RequestSnapshotAsync` until a snapshot arrives, so a snapshot always comes first. `RequestSnapshotAsync` does nothing while the link is down, since `envmgr` asks for a snapshot on every reattach.
+- Keepalive: an HTTP/2 ping after 20 s of silence, and the connection is dropped if no answer comes within 20 s.
 
 ### The fake
 
@@ -254,8 +283,8 @@ sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/Process/; later Queue/, Providers/{Sysbox,Qemu}/
 │   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
-│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/; SandboxSession (sandbox#10)
-│   └── KubernetesLearning.Sbx/            # sbx, the dev CLI
+│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Real/
+│   └── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/
 ├── tests/                                 # from Milestone 2 or 3
 │   ├── SandboxClient.Tests/
 │   ├── EnvManager.Tests/
@@ -304,7 +333,7 @@ No VMs run on your machine. For quick runs, start `envmgr` with `Provider=Proces
 Provider=Process Process__HarnessPath=src/KubernetesLearning.Harness/bin/Debug/net10.0/harness StateDir="$TMPDIR/envmgr" dotnet run --project src/KubernetesLearning.EnvManager
 ```
 
-Until `sbx` exists (sandbox#10), any gRPC client can call it on `127.0.0.1:7070`, such as `grpcurl -plaintext` with the `.proto` files from `contracts`. Real sandboxes run on the staging sandbox host, `oracle`, an arm64 Oracle Cloud VM, through the Sysbox provider; every release deploys there on its own (sandbox#11, [ADR 0006 §6](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0006-staging-and-infra-as-code.md#6-the-sysbox-sandboxes-move-to-oracle-decided-2026-12-08)). The QEMU path is tested later on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server with KVM.
+Then drive it with `sbx` from another terminal, as the [sbx](#sbx) section shows. Real sandboxes run on the staging sandbox host, `oracle`, an arm64 Oracle Cloud VM, through the Sysbox provider; every release deploys there on its own (sandbox#11, [ADR 0006 §6](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0006-staging-and-infra-as-code.md#6-the-sysbox-sandboxes-move-to-oracle-decided-2026-12-08)). The QEMU path is tested later on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server with KVM.
 
 - envmgr settings are env vars only: `Provider`, `Grpc__Listen`, `Harness__Listen`, `Sandbox__MaxConcurrent`, `StateDir` and `Process__HarnessPath` (see [envmgr settings](#envmgr-settings)).
 - Harness settings: `Harness__Url`, `Harness__SandboxId`, `Harness__Token`, as env vars or in `/etc/kubernetes-learning/harness.env` (see [Harness settings](#harness-settings)).

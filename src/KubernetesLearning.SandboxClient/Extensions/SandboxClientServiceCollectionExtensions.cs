@@ -1,4 +1,5 @@
 using KubernetesLearning.SandboxClient.Fakes;
+using KubernetesLearning.SandboxClient.Real;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -30,7 +31,9 @@ public static class SandboxClientServiceCollectionExtensions
 
         if (string.Equals(mode, "Real", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Sandbox__Mode=Real isn't available in this version of SandboxClient.");
+            services.TryAddSingleton<ISandboxSessionFactory>(provider =>
+                new SandboxSessionFactory(provider.GetService<TimeProvider>() ?? TimeProvider.System));
+            return services;
         }
 
         throw new InvalidOperationException($"Sandbox__Mode must be Fake or Real, not '{mode}'.");
