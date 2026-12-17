@@ -1,0 +1,2 @@
+learner ALL=(ALL) NOPASSWD: ALL
+harness ALL=(ALL) NOPASSWD: ALL

@@ -1,0 +1,24 @@
+[Unit]
+Description=k3s server
+Documentation=https://docs.k3s.io
+ConditionHost=cp
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+ExecStartPre=/bin/mkdir -p /var/lib/rancher/k3s/agent/images
+ExecStartPre=/bin/ln -sf /opt/kubelab/k3s-airgap-images.tar.zst /var/lib/rancher/k3s/agent/images/k3s-airgap-images.tar.zst
+ExecStart=/usr/local/bin/k3s server --node-name %H --tls-san cp --token-file /etc/kubelab/cluster-token
+KillMode=process
+Delegate=yes
+LimitNOFILE=1048576
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+TimeoutStartSec=0
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
