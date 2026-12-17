@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="KubernetesLearning.Contracts" Version="0.1.1" />
+    <PackageVersion Include="Grpc.AspNetCore.Server" Version="2.85.0" />
     <PackageVersion Include="Microsoft.Extensions.Configuration.Abstractions" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
   </ItemGroup>
