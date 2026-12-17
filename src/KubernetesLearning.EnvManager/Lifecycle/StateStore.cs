@@ -21,6 +21,7 @@ public sealed class StateStore(EnvManagerSettings settings)
             else
             {
                 Directory.CreateDirectory(folder, PrivateDirectory);
+                File.SetUnixFileMode(folder, PrivateDirectory);
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -44,6 +45,11 @@ public sealed class StateStore(EnvManagerSettings settings)
 
         using (var stream = new FileStream(temporary, options))
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(stream.SafeFileHandle, PrivateFile);
+            }
+
             JsonSerializer.Serialize(stream, state, StateJsonContext.Default.SandboxState);
             stream.Flush(flushToDisk: true);
         }

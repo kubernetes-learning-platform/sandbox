@@ -83,13 +83,8 @@ public sealed partial class HarnessRelay(SandboxRegistry registry, IHostApplicat
                 LogDropped(logger, dropped, entry.Id);
             }
 
-            if (attachment.Reattach)
-            {
-                link.ToHarness.Writer.TryWrite(new HarnessFrame { SnapshotRequest = new SnapshotRequest() });
-            }
-
             LogApiAttached(logger, entry.Id);
-            var reading = ReadFromApiAsync(link, requests, stop);
+            var reading = ReadFromApiAsync(link, requests, attachment.Reattach, stop);
             try
             {
                 await WriteToApiAsync(link, responses, stop.Token);
@@ -134,10 +129,16 @@ public sealed partial class HarnessRelay(SandboxRegistry registry, IHostApplicat
     private static async Task<RpcException?> ReadFromApiAsync(
         RelayLink link,
         IAsyncStreamReader<ConnectRequest> requests,
+        bool reattach,
         CancellationTokenSource stop)
     {
         try
         {
+            if (reattach)
+            {
+                await link.ToHarness.Writer.WriteAsync(new HarnessFrame { SnapshotRequest = new SnapshotRequest() }, stop.Token);
+            }
+
             while (await requests.MoveNext(stop.Token))
             {
                 var frame = requests.Current.Frame;

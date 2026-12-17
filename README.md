@@ -81,7 +81,7 @@ One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that
 ### Tokens and the state dir
 
 - A token, 32 random bytes in base64url, is made when the sandbox is created and belongs to it until it's destroyed; redials reuse it. `envmgr` stores only its SHA-256, compares in constant time and never logs either.
-- `StateStore` keeps one file per sandbox, `StateDir/sandboxes/<id>.json`, with the ID, the token's hash and the creation time. The folder is `0700` and the files `0600`. A file is written before the provider creates the sandbox and deleted after the provider has deleted it.
+- `StateStore` keeps one file per sandbox, `StateDir/sandboxes/<id>.json`, with the ID, the token's hash and the creation time. The folder and the files are set to `0700` and `0600` on every start and write, even when they already exist. A file is written before the provider creates the sandbox and deleted after the provider has deleted it.
 - At start, `envmgr` deletes the state files of sandboxes its provider doesn't list. Re-adopting the ones it does list comes with sandbox#16.
 
 ### envmgr settings
@@ -166,7 +166,7 @@ Which one the course VM runs depends on nested virtualization (OPEN until platfo
 - `Provider=Process` starts `Process__HarnessPath` for each sandbox, with its settings in env vars. It dials `ws://<Harness__Listen>/harness`, through the loopback address when `envmgr` listens on all addresses.
 - The harness's environment holds only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`, `DOTNET_ROOT` and its three `Harness__*` settings, so none of `envmgr`'s own settings reach it.
 - Its stderr lines go to `envmgr`'s log, prefixed with the sandbox ID.
-- `DestroySandbox` and stopping `envmgr` kill its process tree. If it exits on its own, the sandbox is `FAILED` until it's destroyed.
+- `DestroySandbox` and stopping `envmgr` kill its process tree. If the harness still runs 5 s later, `DestroySandbox` fails with `INTERNAL` and the sandbox stays `DESTROYING` until a retry stops it. If the harness exits on its own, the sandbox is `FAILED` until it's destroyed.
 
 ### Sandbox network
 

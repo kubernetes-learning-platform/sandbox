@@ -33,6 +33,7 @@ public sealed partial class ProcessProvider : ISandboxProvider, IAsyncDisposable
     public Task CreateAsync(SandboxSpec spec, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(spec);
+        cancellationToken.ThrowIfCancellationRequested();
         var startInfo = new ProcessStartInfo(harnessPath)
         {
             UseShellExecute = false,
@@ -84,9 +85,10 @@ public sealed partial class ProcessProvider : ISandboxProvider, IAsyncDisposable
 
     public async Task DestroyAsync(string sandboxId, CancellationToken cancellationToken)
     {
-        if (processes.TryRemove(sandboxId, out var process))
+        if (processes.TryRemove(sandboxId, out var process) && !await StopAsync(sandboxId, process))
         {
-            await StopAsync(sandboxId, process, cancellationToken);
+            processes.TryAdd(sandboxId, process);
+            throw new ProviderException($"The harness of sandbox {sandboxId} still runs after being killed.");
         }
     }
 
@@ -99,40 +101,38 @@ public sealed partial class ProcessProvider : ISandboxProvider, IAsyncDisposable
         {
             if (processes.TryRemove(sandboxId, out var process))
             {
-                await StopAsync(sandboxId, process, CancellationToken.None);
+                await StopAsync(sandboxId, process);
             }
         }
     }
 
-    private async Task StopAsync(string sandboxId, SystemProcess process, CancellationToken cancellationToken)
+    private async Task<bool> StopAsync(string sandboxId, SystemProcess process)
     {
         try
         {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-            }
+            process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException)
+        {
+        }
 
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            limit.CancelAfter(exitTimeout);
-            try
-            {
-                await process.WaitForExitAsync(limit.Token);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        using var limit = new CancellationTokenSource(exitTimeout);
+        try
+        {
+            await process.WaitForExitAsync(limit.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!process.HasExited)
             {
                 LogStillRunning(logger, sandboxId, exitTimeout.TotalSeconds);
+                return false;
             }
         }
-        finally
-        {
-            process.Dispose();
-        }
 
+        process.Dispose();
         LogStopped(logger, sandboxId);
+        return true;
     }
 
     private void OnExited(string sandboxId, SystemProcess process)

@@ -80,6 +80,7 @@ public sealed partial class SandboxRegistry
         {
             store.Save(state);
             await provider.CreateAsync(new SandboxSpec(entry.Id, token), cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             LogCreated(logger, entry.Id);
             return entry;
         }
