@@ -16,7 +16,7 @@ Everything that runs a sandbox for kubernetes-learning-platform, a live Kubernet
 Providers: `SysboxProvider` (per session a Docker network, three node containers and a workstation container, all under Sysbox; the staging sandbox host, `oracle`, now, and the course VM if it has no KVM), `QemuProvider` (a QEMU/libvirt VM per session with the nodes inside; the course VM if it has KVM, tested on a home Proxmox server) and `ProcessProvider` (the harness as a plain process, for tests and quick runs). Which one the course VM runs is OPEN until platform#6.
 
 - **Owner:** Filip.
-- **Status:** in progress. `SandboxClient` has `ISandboxSession`, its factory, `AddSandboxClient` and the `steady` fake (sandbox#7); the harness has its connection and exec on the workstation (sandbox#8); `envmgr` has its gRPC service, the `/harness` endpoint, the relay, the state store and the process provider (sandbox#9); `sbx` is empty and builds. There are no tests yet.
+- **Status:** in progress. `SandboxClient` has `ISandboxSession`, its factory, `AddSandboxClient` and the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17); the harness has its connection and exec on the workstation (sandbox#8); `envmgr` has its gRPC service, the `/harness` endpoint, the relay, the state store and the process provider (sandbox#9); `sbx` is empty and builds. There are no tests yet.
 - **Design:** `README.md` here, ARCHITECTURE §4.2, §4.3 and §10, and ADR 0003 and ADR 0004 in the `docs` repo. Where they disagree, the `docs` repo wins.
 
 ## Layout
