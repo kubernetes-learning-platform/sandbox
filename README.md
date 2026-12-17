@@ -317,7 +317,7 @@ Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR
 - `KubernetesLearning.SandboxClient` at the same version → GitHub Packages
 - from sandbox#12 and #13, the node and workstation images → GHCR; later the scenario images (`demo-web`, `traffic-probe`), multi-arch
 
-The staging deploy in the private `infra` repo installs each release's linux-x64 `envmgr` and `sbx` (infra#3).
+After a release, `release.yml` sends a `sandbox-release` dispatch with the version to the private `infra` repo, with the update bot App's token, and `infra`'s `deploy-sandbox.yml` installs that release's `envmgr`, `sbx` and harness on the staging sandbox host, `oracle`, for its architecture (infra#3).
 
 The qcow2 sandbox template (x64), with the matching harness baked in, is built by Packer through `platform`'s `sandbox-template.yml`. It needs KVM, so it runs on the self-hosted runner on the course VM. This repo is public and can't use that runner, so the private deploy repo starts the build. The template stays on the VM, where the provider picks it up.
 
