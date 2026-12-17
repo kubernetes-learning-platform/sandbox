@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the `steady` fake (sandbox#7), the harness has its connection and exec on the workstation (sandbox#8), and `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9). `sbx` is empty and builds. There are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8), and `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9). `sbx` is empty and builds. There are no tests yet.
 
 ---
 
@@ -219,7 +219,7 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 | Setting (in `api`) | Values |
 |---|---|
 | `Sandbox__Mode` | `Fake`, or `Real` once `SandboxSession` exists (sandbox#10). Anything else fails at startup. |
-| `Sandbox__FakeScript` | `steady`, the default. `rollout`, `crashloop` and `node-down` follow with sandbox#17. |
+| `Sandbox__FakeScript` | `steady`, the default, or `rollout`, `crashloop` or `node-down` ([The fake](#the-fake)). |
 
 `AddSandboxClient` uses the `TimeProvider` registered in `api`, or the system clock. Tests can skip it and create `new FakeSandboxSession(id, "steady", fakeTimeProvider)` directly.
 
@@ -233,7 +233,16 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 | 17 | The old pod and its edges are removed. The replacement is ContainerCreating, with a `runs_on` edge to the old pod's node. | `Scheduled` |
 | 20 | The replacement is Running and ready, its `selects` edge OK, the workloads 3 of 3 and Available, and the Service 3 endpoints. | `Pulled`, `Created`, `Started` |
 
+The other scripts start from the same cluster and loop forever too:
+
+| Script | What it acts out | Events |
+|---|---|---|
+| `rollout` | 15 seconds in, the Deployment's image changes from `nginx:1.27` to `nginx:1.28`, and a second ReplicaSet scales up one pod at a time, with one extra pod and none unavailable. Each new pod is scheduled at once and is Running and ready 3 seconds later, when one old pod goes Terminating; it's removed 2 seconds after that. The Service keeps 3 endpoints throughout, and the old ReplicaSet stays at 0 of 0. After 15 seconds on `nginx:1.28` it rolls back the same way, scaling the first ReplicaSet up again, as Kubernetes does when the template matches an earlier one. | `ScalingReplicaSet`, `SuccessfulCreate`, `Scheduled`, `Pulled`, `Created`, `Started`, `SuccessfulDelete`, `Killing` |
+| `crashloop` | 15 seconds in, the pod on `w1` exits with an error: Error, not ready, its `selects` edge `NOT_READY`, the Deployment and ReplicaSet Warning at 2 of 3 (`MinimumReplicasUnavailable`), and the Service 2 endpoints. It goes `CrashLoopBackOff`, restarts and crashes again after 10 and then 20 seconds, and 20 seconds later it stays Running. Its restarts keep rising from cycle to cycle. | `BackOff` warnings with a rising count, and `Pulled`, `Created`, `Started` on each restart |
+| `node-down` | 15 seconds in, the worker running the most pods goes NotReady (an Error cross) and its pods Unknown and not ready, with the Deployment and ReplicaSet Warning. 10 seconds later those pods are marked for deletion and stay Terminating, because their node is gone, while replacements start on the least loaded other nodes and are ready 3 seconds after that. 20 seconds later the node is Ready again and the stuck pods disappear. The next cycle takes down whichever worker then runs the most pods. | `NodeNotReady` on the node, and as warnings on its pods; `TaintManagerEviction`, `SuccessfulCreate`, `Scheduled`, `Pulled`, `Created`, `Started`, `NodeReady` |
+
 - Every kind of change shows up: entities and edges added, changed and removed.
+- An event that happens again keeps its ID, and its count rises, as Kubernetes counts repeated events.
 - UIDs are version 8 UUIDs derived from the sandbox ID and the object's name, so one sandbox ID always gives the same UIDs. Edge IDs are `<type>:<from_id>:<to_id>`, with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses` as the type; the harness's topology uses the same names.
 - Exec returns `fake: ran <argv> on the workstation` (or `on w2`) and exit code 0. An unknown node is `NOT_FOUND`, an empty command or a missing actor `INVALID_ARGUMENT`.
 - `DropLink()` and `RestoreLink()` act out a link drop: `Reconnecting`, no frames, and exec fails with a retryable `UNAVAILABLE`; then `Live` and a fresh snapshot. The script keeps running meanwhile, so that snapshot has a later revision. `RequestSnapshotAsync` does nothing while the link is down, since a snapshot follows when it comes back.
