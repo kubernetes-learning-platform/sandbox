@@ -1,0 +1,14 @@
+[Unit]
+Description=kubernetes-learning harness
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=harness
+ExecStart=/usr/local/bin/harness
+Restart=always
+RestartSec=2s
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

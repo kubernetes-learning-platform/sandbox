@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), and `images/node/` has the node image (sandbox#12). There are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), and `images/` has the node image (sandbox#12) and the workstation image (sandbox#13). There are no tests yet.
 
 ---
 
@@ -201,6 +201,29 @@ docker network create kl-try && for n in cp w1 w2; do docker run -d --runtime=sy
 docker exec kl-try-cp k3s kubectl get nodes
 ```
 
+### The workstation image
+
+`images/workstation/` is the workstation from ADR 0004 §2 as a container, for the Sysbox provider: Ubuntu 24.04 with systemd as init, `kubectl`, an ssh client and the harness. It runs only under Sysbox, never `--privileged`. On the QEMU path the sandbox VM is the workstation, so everything the two share is in `setup.sh` and `files/`, which the VM template can run too; the Dockerfile adds only the harness and what a container needs.
+
+**What a provider puts in, before the first start.** The image is public and holds no secret:
+
+| File | Owner, mode | What it is |
+|---|---|---|
+| `/etc/kubernetes-learning/harness.env` | 1001 (`harness`), `0600` | The [harness settings](#harness-settings), the token included |
+| `/etc/kubelab/ssh/id_learner` | 1000 (`learner`), `0600` | The learner's private key. Its public half is the nodes' `/etc/kubelab/ssh/learner`. |
+| `/etc/kubelab/ssh/id_harness` | 1001 (`harness`), `0600` | The harness's private key, with its public half in the nodes' `/etc/kubelab/ssh/harness` |
+
+They are files and not env vars on the container, because every process started with `docker exec` gets the container's env vars, the token with them.
+
+- **Users:** `learner` and `harness`, with the same uids as on the nodes. Neither has `sudo`, which isn't installed, and there is no Docker. The learner's root is inside the nodes: `ssh cp`, `ssh w1` and `ssh w2` work as either user with its own key, and `sudo` works there. A node's host key is trusted the first time it's seen.
+- **The harness** runs as `harness.service`, as its own user, and restarts if it stops. With a setting missing it exits with code 2 and stays down, and `journalctl -u harness` names the setting.
+- **kubeconfig:** at boot, `kubeconfig@learner` and `kubeconfig@harness` fetch the cluster's admin kubeconfig from `cp` over ssh, point it at `https://cp:6443`, and write each user's own `~/.kube/config` once the API server answers. They retry every 2 s until then, and never overwrite a config that's there.
+- **The learner's limits:** 512 MiB of memory, one CPU and 256 processes, on systemd's `user-1000.slice` (CALL, until sandbox#15 measures a sandbox). They hold for every login session, so a learner's shell must be started through PAM, with `su -` or `sudo -i`.
+- **kubectl** is v1.37.4, the version of the nodes' k3s. `setup.sh` pins it with its SHA-256 for each architecture; bump it together with k3s.
+- **Build:** `scripts/build-workstation-image.sh` builds it for this machine's architecture, or another with `--platform`, as `kubelab/workstation:dev` (`--tag` changes it). It compiles the harness as Native AOT inside the build, so it needs `GITHUB_PACKAGES_TOKEN` (see [Packages](#packages)). A release publishes `ghcr.io/kubernetes-learning-platform/sandbox-workstation` for linux/amd64 and linux/arm64, tagged `vX.Y.Z` and with the commit SHA.
+
+Under Sysbox, with three nodes next to it, the image is still to be checked on the staging sandbox host, from the first release that publishes it (sandbox#13).
+
 ### The process provider
 
 - `Provider=Process` starts `Process__HarnessPath` for each sandbox, with its settings in env vars. It dials `ws://<Harness__Listen>/harness`, through the loopback address when `envmgr` listens on all addresses.
@@ -385,7 +408,8 @@ Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR
 - the `vX.Y.Z` tag, made by CI
 - a GitHub Release with `harness-<rid>` (Native AOT), `envmgr-<rid>` and `sbx-<rid>` (self-contained single files) for **linux-x64 and linux-arm64**, and `SHA256SUMS`. Release files lose their executable bit, so the installer sets it.
 - `KubernetesLearning.SandboxClient` at the same version → GitHub Packages
-- the node image, `ghcr.io/kubernetes-learning-platform/sandbox-node:vX.Y.Z`, for linux/amd64 and linux/arm64 (see [The node image](#the-node-image)); the workstation image follows with sandbox#13, and later the scenario images (`demo-web`, `traffic-probe`)
+- the node image, `ghcr.io/kubernetes-learning-platform/sandbox-node:vX.Y.Z`, for linux/amd64 and linux/arm64 (see [The node image](#the-node-image))
+- the workstation image, `ghcr.io/kubernetes-learning-platform/sandbox-workstation:vX.Y.Z`, for the same two (see [The workstation image](#the-workstation-image)); later also the scenario images (`demo-web`, `traffic-probe`)
 
 After a release, `release.yml` sends a `sandbox-release` dispatch with the version to the private `infra` repo, with the update bot App's token, and `infra`'s `deploy-sandbox.yml` installs that release's `envmgr`, `sbx` and harness on the staging sandbox host, `oracle`, for its architecture (infra#3).
 

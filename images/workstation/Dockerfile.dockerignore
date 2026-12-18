@@ -1,0 +1,10 @@
+*
+!global.json
+!Directory.Build.props
+!Directory.Packages.props
+!nuget.config
+!.editorconfig
+!src/KubernetesLearning.Harness
+!images/workstation
+**/bin
+**/obj
