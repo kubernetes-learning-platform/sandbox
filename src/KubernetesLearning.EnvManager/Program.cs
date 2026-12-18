@@ -3,6 +3,7 @@ using KubernetesLearning.EnvManager.Grpc;
 using KubernetesLearning.EnvManager.Lifecycle;
 using KubernetesLearning.EnvManager.Providers;
 using KubernetesLearning.EnvManager.Providers.Process;
+using KubernetesLearning.EnvManager.Providers.Sysbox;
 using KubernetesLearning.EnvManager.Relay;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 
@@ -29,7 +30,16 @@ builder.Services.AddGrpc();
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<StateStore>();
-builder.Services.AddSingleton<ISandboxProvider, ProcessProvider>();
+if (settings.Provider == SandboxProviderKind.Sysbox)
+{
+    builder.Services.AddSingleton<IDocker, DockerCli>();
+    builder.Services.AddSingleton<ISandboxProvider, SysboxProvider>();
+}
+else
+{
+    builder.Services.AddSingleton<ISandboxProvider, ProcessProvider>();
+}
+
 builder.Services.AddSingleton<SandboxRegistry>();
 builder.Services.AddSingleton<HarnessRelay>();
 builder.Services.AddSingleton<HarnessWebSocketEndpoint>();
@@ -43,6 +53,11 @@ catch (EnvManagerSettingsException exception)
 {
     await Console.Error.WriteLineAsync(exception.Message);
     return 2;
+}
+catch (ProviderException exception)
+{
+    await Console.Error.WriteLineAsync(exception.Message);
+    return 1;
 }
 
 var harnessEndpoint = app.Services.GetRequiredService<HarnessWebSocketEndpoint>();

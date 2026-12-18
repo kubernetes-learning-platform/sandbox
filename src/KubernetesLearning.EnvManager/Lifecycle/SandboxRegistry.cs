@@ -36,11 +36,17 @@ public sealed partial class SandboxRegistry
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         store.EnsureCreated();
-        var running = await provider.ListAsync(cancellationToken);
-        var removed = store.RemoveAllExcept(running);
+        var leftovers = await provider.ListAsync(cancellationToken);
+        var removed = store.RemoveAllExcept(leftovers);
         if (removed > 0)
         {
             LogStaleStateRemoved(logger, removed);
+        }
+
+        foreach (var sandboxId in leftovers)
+        {
+            LogLeftoverFound(logger, sandboxId);
+            DestroyLeftover(sandboxId);
         }
     }
 
@@ -133,6 +139,19 @@ public sealed partial class SandboxRegistry
         }
     }
 
+    private void DestroyLeftover(string sandboxId)
+    {
+        var state = new SandboxState(sandboxId, SandboxTokens.Hash(SandboxTokens.New()), time.GetUtcNow());
+        var entry = new SandboxEntry(state, provider.Nodes);
+        entry.BeginDestroy("Destroying a sandbox left from before envmgr started.", time.GetUtcNow());
+        entry.MarkCreated();
+        lock (gate)
+        {
+            sandboxes.Add(entry.Id, entry);
+            entry.Destroying = Task.Run(() => DestroyCoreAsync(entry), CancellationToken.None);
+        }
+    }
+
     private async Task DestroyCoreAsync(SandboxEntry entry)
     {
         entry.BeginDestroy("Destroying the sandbox.", time.GetUtcNow());
@@ -190,6 +209,9 @@ public sealed partial class SandboxRegistry
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Removed {Count} state files of sandboxes that no longer exist")]
     private static partial void LogStaleStateRemoved(ILogger logger, int count);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Found sandbox {SandboxId}, left from before envmgr started")]
+    private static partial void LogLeftoverFound(ILogger logger, string sandboxId);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Created sandbox {SandboxId}")]
     private static partial void LogCreated(ILogger logger, string sandboxId);
