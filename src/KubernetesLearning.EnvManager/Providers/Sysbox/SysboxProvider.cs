@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using KubernetesLearning.EnvManager.Lifecycle;
 using KubernetesLearning.EnvManager.Relay;
+using KubernetesLearning.Shared;
 
 namespace KubernetesLearning.EnvManager.Providers.Sysbox;
 
@@ -140,47 +141,39 @@ public sealed partial class SysboxProvider : ISandboxProvider, IAsyncDisposable
 
     private async Task WatchAsync(string sandboxId, CancellationTokenSource stopping)
     {
-        var workstation = Container(sandboxId, WorkstationName);
-        try
+        var token = stopping.Token;
+        if (await Attempt.UnlessCancelledAsync(() => WaitUntilStoppedAsync(sandboxId, token), token) && !token.IsCancellationRequested)
         {
-            do
-            {
-                try
-                {
-                    await docker.RunAsync(["wait", workstation], Timeout.InfiniteTimeSpan, default, stopping.Token);
-                }
-                catch (ProviderException exception)
-                {
-                    LogWatchFailed(logger, sandboxId, exception.Message);
-                }
-
-                await Task.Delay(recheckDelay, time, stopping.Token);
-            }
-            while (await IsRunningAsync(workstation));
-
-            stopping.Token.ThrowIfCancellationRequested();
             Exited?.Invoke(this, new SandboxExitedEventArgs(sandboxId, "The workstation container stopped."));
         }
-        catch (OperationCanceledException)
+
+        watches.TryRemove(new KeyValuePair<string, CancellationTokenSource>(sandboxId, stopping));
+        stopping.Dispose();
+    }
+
+    private async Task WaitUntilStoppedAsync(string sandboxId, CancellationToken cancellationToken)
+    {
+        var workstation = Container(sandboxId, WorkstationName);
+        do
         {
+            var failure = await Attempt.RunAsync<ProviderException>(
+                () => docker.RunAsync(["wait", workstation], Timeout.InfiniteTimeSpan, default, cancellationToken));
+            if (failure is not null)
+            {
+                LogWatchFailed(logger, sandboxId, failure.Message);
+            }
+
+            await Task.Delay(recheckDelay, time, cancellationToken);
         }
-        finally
-        {
-            watches.TryRemove(new KeyValuePair<string, CancellationTokenSource>(sandboxId, stopping));
-            stopping.Dispose();
-        }
+        while (await IsRunningAsync(workstation));
     }
 
     private async Task<bool> IsRunningAsync(string container)
     {
-        try
-        {
-            return (await RunAsync(["inspect", "--format", "{{.State.Running}}", container])).Trim() == "true";
-        }
-        catch (ProviderException)
-        {
-            return false;
-        }
+        var running = string.Empty;
+        await Attempt.RunAsync<ProviderException>(
+            async () => running = await RunAsync(["inspect", "--format", "{{.State.Running}}", container]));
+        return running.Trim() == "true";
     }
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Started the containers of sandbox {SandboxId}")]

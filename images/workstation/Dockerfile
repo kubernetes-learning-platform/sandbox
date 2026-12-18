@@ -5,6 +5,7 @@ ARG VERSION=0.0.0-dev
 
 WORKDIR /src
 COPY global.json Directory.Build.props Directory.Packages.props nuget.config .editorconfig ./
+COPY src/Shared/ src/Shared/
 COPY src/KubernetesLearning.Harness/ src/KubernetesLearning.Harness/
 RUN --mount=type=secret,id=github-packages-token,env=GITHUB_PACKAGES_TOKEN \
     dotnet publish src/KubernetesLearning.Harness --configuration Release --use-current-runtime \

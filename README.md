@@ -367,7 +367,8 @@ sandbox/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/{Process,Sysbox}/, Diagnostics/; later Queue/, Providers/Qemu/
 │   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Cluster/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
 │   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Real/
-│   └── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/
+│   ├── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/
+│   └── Shared/                            # Attempt.cs, compiled into the harness, envmgr and SandboxClient
 ├── tests/                                 # from Milestone 2 or 3
 │   ├── SandboxClient.Tests/
 │   ├── EnvManager.Tests/

@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using KubernetesLearning.Shared;
 
 namespace KubernetesLearning.Harness;
 
@@ -60,14 +61,10 @@ public sealed partial record HarnessSettings(Uri Url, string SandboxId, string T
             return values;
         }
 
-        string[] lines;
-        try
+        string[] lines = [];
+        if (Attempt.Run<IOException, UnauthorizedAccessException>(() => lines = File.ReadAllLines(path)) is { } failure)
         {
-            lines = File.ReadAllLines(path);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            throw new HarnessSettingsException($"Couldn't read {path}: {exception.Message}");
+            throw new HarnessSettingsException($"Couldn't read {path}: {failure.Message}");
         }
 
         foreach (var rawLine in lines)

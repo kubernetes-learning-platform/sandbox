@@ -13,4 +13,8 @@
     <PackageReference Include="KubernetesLearning.Contracts" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="../Shared/*.cs" LinkBase="Shared" />
+  </ItemGroup>
+
 </Project>

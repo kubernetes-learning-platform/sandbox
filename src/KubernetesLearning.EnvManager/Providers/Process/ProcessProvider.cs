@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using KubernetesLearning.EnvManager.Relay;
+using KubernetesLearning.Shared;
 using SystemProcess = System.Diagnostics.Process;
 
 namespace KubernetesLearning.EnvManager.Providers.Process;
@@ -67,15 +68,11 @@ public sealed partial class ProcessProvider : ISandboxProvider, IAsyncDisposable
             throw new ProviderException($"Sandbox {spec.Id} already has a harness process.");
         }
 
-        try
-        {
-            process.Start();
-        }
-        catch (Win32Exception exception)
+        if (Attempt.Run<Win32Exception>(() => process.Start()) is { } failure)
         {
             processes.TryRemove(spec.Id, out _);
             process.Dispose();
-            throw new ProviderException($"Couldn't start the harness at {harnessPath}: {exception.Message}", exception);
+            throw new ProviderException($"Couldn't start the harness at {harnessPath}: {failure.Message}", failure);
         }
 
         process.BeginErrorReadLine();
@@ -108,26 +105,13 @@ public sealed partial class ProcessProvider : ISandboxProvider, IAsyncDisposable
 
     private async Task<bool> StopAsync(string sandboxId, SystemProcess process)
     {
-        try
-        {
-            process.Kill(entireProcessTree: true);
-        }
-        catch (InvalidOperationException)
-        {
-        }
-
+        Attempt.Run<InvalidOperationException>(() => process.Kill(entireProcessTree: true));
         using var limit = new CancellationTokenSource(exitTimeout);
-        try
+        var timedOut = await Attempt.RunAsync<OperationCanceledException>(() => process.WaitForExitAsync(limit.Token)) is not null;
+        if (timedOut && !process.HasExited)
         {
-            await process.WaitForExitAsync(limit.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            if (!process.HasExited)
-            {
-                LogStillRunning(logger, sandboxId, exitTimeout.TotalSeconds);
-                return false;
-            }
+            LogStillRunning(logger, sandboxId, exitTimeout.TotalSeconds);
+            return false;
         }
 
         process.Dispose();

@@ -5,6 +5,7 @@ using Google.Protobuf;
 using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Processes;
 using KubernetesLearning.Harness.Transport;
+using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 using Duration = Google.Protobuf.WellKnownTypes.Duration;
 
@@ -62,14 +63,12 @@ public sealed class ExecHandler(IReadOnlyList<string> nodes, TimeProvider time)
             return;
         }
 
-        SshCommand? nodeCommand;
-        try
+        SshCommand? nodeCommand = null;
+        var unprepared = Attempt.Run<IOException, UnauthorizedAccessException>(
+            () => nodeCommand = onNode ? new SshCommand(request.Target.Node, request.Argv) : null);
+        if (unprepared is not null)
         {
-            nodeCommand = onNode ? new SshCommand(request.Target.Node, request.Argv) : null;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            Log.Error($"exec {request.RequestId}: couldn't create ssh's log file: {exception.Message}");
+            Log.Error($"exec {request.RequestId}: couldn't create ssh's log file: {unprepared.Message}");
             await SendFailureAsync(connection, request, started, ErrorCode.Internal,
                 "The harness couldn't prepare the command.", retryable: true);
             return;
@@ -91,11 +90,7 @@ public sealed class ExecHandler(IReadOnlyList<string> nodes, TimeProvider time)
         }
 
         using var process = new Process { StartInfo = info };
-        try
-        {
-            process.Start();
-        }
-        catch (Exception exception) when (exception is Win32Exception or ArgumentException or InvalidOperationException)
+        if (Attempt.Run<Win32Exception, ArgumentException, InvalidOperationException>(() => process.Start()) is not null)
         {
             await SendFailureAsync(connection, request, started, ErrorCode.InvalidArgument,
                 $"Couldn't start {argv[0]}.", retryable: false);
@@ -103,14 +98,11 @@ public sealed class ExecHandler(IReadOnlyList<string> nodes, TimeProvider time)
         }
 
         Log.Info($"exec {request.RequestId}: started {request.Argv[0]} on {(onNode ? request.Target.Node : "the workstation")}");
-        try
-        {
-            await SuperviseAsync(process, ssh, request, connection, timeout, started);
-        }
-        catch (Exception exception)
+        if (await Attempt.RunAsync<Exception>(
+            () => SuperviseAsync(process, ssh, request, connection, timeout, started)) is { } failure)
         {
             ChildProcess.Kill(process);
-            Log.Error($"exec {request.RequestId}: failed: {exception}");
+            Log.Error($"exec {request.RequestId}: failed: {failure}");
             await SendFailureAsync(connection, request, started, ErrorCode.Internal,
                 "The harness failed while running the command.", retryable: true);
         }
@@ -135,22 +127,14 @@ public sealed class ExecHandler(IReadOnlyList<string> nodes, TimeProvider time)
             PumpAsync(errors, OutputStream.Stderr, request.RequestId, connection, pumpsStopping.Token));
         _ = WriteStdinAsync(process.StandardInput.BaseStream, request.Stdin);
 
-        var killed = false;
-        try
+        var killed = await Attempt.RunAsync<OperationCanceledException>(
+            () => process.WaitForExitAsync(stopping.Token)) is not null;
+        if (killed)
         {
-            await process.WaitForExitAsync(stopping.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            killed = true;
             ChildProcess.Kill(process);
         }
 
-        try
-        {
-            await pumps.WaitAsync(drainLimit, time);
-        }
-        catch (TimeoutException)
+        if (await Attempt.RunAsync<TimeoutException>(() => pumps.WaitAsync(drainLimit, time)) is not null)
         {
             Log.Warn($"exec {request.RequestId}: output still open {drainLimit.TotalSeconds:0} s after exit");
         }
@@ -200,17 +184,10 @@ public sealed class ExecHandler(IReadOnlyList<string> nodes, TimeProvider time)
             return true;
         }
 
-        TimeSpan value;
-        try
-        {
-            value = requested.ToTimeSpan();
-        }
-        catch (InvalidOperationException)
-        {
-            return false;
-        }
-
-        if (value <= TimeSpan.Zero || value > MaxTimeout)
+        var value = TimeSpan.Zero;
+        if (Attempt.Run<InvalidOperationException>(() => value = requested.ToTimeSpan()) is not null
+            || value <= TimeSpan.Zero
+            || value > MaxTimeout)
         {
             return false;
         }
@@ -227,17 +204,13 @@ public sealed class ExecHandler(IReadOnlyList<string> nodes, TimeProvider time)
         CancellationToken stopping)
     {
         var buffer = new byte[ChunkBytes];
-        try
+        await Attempt.RunAsync<OperationCanceledException, IOException, ObjectDisposedException>(async () =>
         {
             int read;
-            while ((read = await output.ReadAsync(buffer, stopping)) > 0)
+            var sent = true;
+            while (sent && (read = await output.ReadAsync(buffer, stopping)) > 0)
             {
-                if (stopping.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                var sent = await connection.SendAsync(
+                sent = !stopping.IsCancellationRequested && await connection.SendAsync(
                     new HarnessFrame
                     {
                         ExecOutput = new ExecOutput
@@ -248,39 +221,14 @@ public sealed class ExecHandler(IReadOnlyList<string> nodes, TimeProvider time)
                         },
                     },
                     stopping);
-                if (!sent)
-                {
-                    return;
-                }
             }
-        }
-        catch (Exception exception) when (exception is OperationCanceledException or IOException or ObjectDisposedException)
-        {
-        }
+        });
     }
 
     private static async Task WriteStdinAsync(Stream input, ByteString stdin)
     {
-        try
-        {
-            if (!stdin.IsEmpty)
-            {
-                await input.WriteAsync(stdin.Memory);
-            }
-        }
-        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
-        {
-        }
-        finally
-        {
-            try
-            {
-                await input.DisposeAsync();
-            }
-            catch (IOException)
-            {
-            }
-        }
+        await Attempt.RunAsync<IOException, ObjectDisposedException>(() => input.WriteAsync(stdin.Memory).AsTask());
+        await Attempt.RunAsync<IOException>(() => input.DisposeAsync().AsTask());
     }
 
     private async Task SendFailureAsync(

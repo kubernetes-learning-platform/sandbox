@@ -1,4 +1,5 @@
 using System.Text.Json;
+using KubernetesLearning.Shared;
 
 namespace KubernetesLearning.EnvManager.Lifecycle;
 
@@ -12,23 +13,24 @@ public sealed class StateStore(EnvManagerSettings settings)
 
     public void EnsureCreated()
     {
-        try
-        {
-            if (OperatingSystem.IsWindows())
-            {
-                Directory.CreateDirectory(folder);
-            }
-            else
-            {
-                Directory.CreateDirectory(folder, PrivateDirectory);
-                File.SetUnixFileMode(folder, PrivateDirectory);
-            }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        if (Attempt.Run<IOException, UnauthorizedAccessException>(CreateFolder) is { } failure)
         {
             throw new EnvManagerSettingsException(
-                $"Couldn't create {folder}: {exception.Message} Set StateDir to a folder envmgr can write.",
-                exception);
+                $"Couldn't create {folder}: {failure.Message} Set StateDir to a folder envmgr can write.",
+                failure);
+        }
+    }
+
+    private void CreateFolder()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(folder);
+        }
+        else
+        {
+            Directory.CreateDirectory(folder, PrivateDirectory);
+            File.SetUnixFileMode(folder, PrivateDirectory);
         }
     }
 

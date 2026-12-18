@@ -4,6 +4,7 @@ using System.Net.WebSockets;
 using System.Threading.Channels;
 using Google.Protobuf;
 using KubernetesLearning.EnvManager.Lifecycle;
+using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.EnvManager.Relay;
@@ -41,24 +42,20 @@ public sealed partial class HarnessWebSocketEndpoint(
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, lifetime.ApplicationStopping);
         var buffer = new ArrayBufferWriter<byte>(ReceiveChunkBytes);
 
-        SandboxEntry entry;
-        string version;
-        try
+        (SandboxEntry Entry, string Version)? hello = null;
+        var failure = await Attempt.RunAsync<HarnessProtocolException, OperationCanceledException, WebSocketException>(
+            async () => hello = await ReceiveHelloAsync(socket, buffer, stopping.Token));
+        if (failure is HarnessProtocolException refused)
         {
-            (entry, version) = await ReceiveHelloAsync(socket, buffer, stopping.Token);
+            LogRefused(logger, remote, refused.Message);
+            await CloseAsync(socket, refused.Status, refused.Message);
         }
-        catch (HarnessProtocolException exception)
-        {
-            LogRefused(logger, remote, exception.Message);
-            await CloseAsync(socket, exception.Status, exception.Message);
-            return;
-        }
-        catch (OperationCanceledException) when (!stopping.IsCancellationRequested)
+        else if (failure is OperationCanceledException && !stopping.IsCancellationRequested)
         {
             LogNoHello(logger, remote, HelloTimeout.TotalSeconds);
-            return;
         }
-        catch (Exception exception) when (exception is OperationCanceledException or WebSocketException)
+
+        if (hello is not { Entry: var entry, Version: var version })
         {
             return;
         }
@@ -148,7 +145,7 @@ public sealed partial class HarnessWebSocketEndpoint(
         ChannelReader<HarnessFrame> frames,
         CancellationToken cancellationToken)
     {
-        try
+        var failure = await Attempt.RunAsync<OperationCanceledException, WebSocketException>(async () =>
         {
             while (await frames.WaitToReadAsync(cancellationToken))
             {
@@ -158,17 +155,13 @@ public sealed partial class HarnessWebSocketEndpoint(
                     frames.TryRead(out _);
                 }
             }
-
-            return "the send queue closed";
-        }
-        catch (OperationCanceledException)
+        });
+        return failure switch
         {
-            return "closing";
-        }
-        catch (WebSocketException exception)
-        {
-            return $"sending failed: {exception.Message}";
-        }
+            null => "the send queue closed",
+            OperationCanceledException => "closing",
+            _ => $"sending failed: {failure.Message}",
+        };
     }
 
     private async Task<(string Reason, WebSocketCloseStatus? Status, string? Description)> ReceiveLoopAsync(
@@ -177,27 +170,20 @@ public sealed partial class HarnessWebSocketEndpoint(
         ArrayBufferWriter<byte> buffer,
         CancellationToken cancellationToken)
     {
-        try
+        var failure = await Attempt.RunAsync<HarnessProtocolException, OperationCanceledException, WebSocketException>(async () =>
         {
             while (await ReceiveFrameAsync(socket, buffer, cancellationToken) is { } frame)
             {
                 relay.FromHarness(entry, frame);
             }
-
-            return ("the harness closed the connection", WebSocketCloseStatus.NormalClosure, null);
-        }
-        catch (HarnessProtocolException exception)
+        });
+        return failure switch
         {
-            return (exception.Message, exception.Status, exception.Message);
-        }
-        catch (OperationCanceledException)
-        {
-            return ("closing", null, null);
-        }
-        catch (WebSocketException exception)
-        {
-            return ($"receiving failed: {exception.Message}", null, null);
-        }
+            null => ("the harness closed the connection", WebSocketCloseStatus.NormalClosure, null),
+            HarnessProtocolException broken => (broken.Message, broken.Status, broken.Message),
+            OperationCanceledException => ("closing", null, null),
+            _ => ($"receiving failed: {failure.Message}", null, null),
+        };
     }
 
     private static async Task<HarnessFrame?> ReceiveFrameAsync(
@@ -228,26 +214,17 @@ public sealed partial class HarnessWebSocketEndpoint(
             throw new HarnessProtocolException(WebSocketCloseStatus.InvalidMessageType, "Only binary messages are allowed.");
         }
 
-        try
-        {
-            return HarnessFrame.Parser.ParseFrom(buffer.WrittenSpan);
-        }
-        catch (InvalidProtocolBufferException)
-        {
-            throw new HarnessProtocolException(WebSocketCloseStatus.InvalidPayloadData, "A message wasn't a HarnessFrame.");
-        }
+        var frame = new HarnessFrame();
+        return Attempt.Run<InvalidProtocolBufferException>(() => frame.MergeFrom(buffer.WrittenSpan)) is null
+            ? frame
+            : throw new HarnessProtocolException(WebSocketCloseStatus.InvalidPayloadData, "A message wasn't a HarnessFrame.");
     }
 
     private static async Task CloseAsync(WebSocket socket, WebSocketCloseStatus status, string? description)
     {
         using var timeout = new CancellationTokenSource(closeTimeout);
-        try
-        {
-            await socket.CloseOutputAsync(status, description, timeout.Token);
-        }
-        catch (Exception exception) when (exception is WebSocketException or OperationCanceledException or InvalidOperationException)
-        {
-        }
+        await Attempt.RunAsync<WebSocketException, OperationCanceledException, InvalidOperationException>(
+            () => socket.CloseOutputAsync(status, description, timeout.Token));
     }
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Refused a harness connection from {Remote}: {Reason}")]

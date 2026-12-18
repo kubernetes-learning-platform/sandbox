@@ -4,6 +4,7 @@
 !Directory.Packages.props
 !nuget.config
 !.editorconfig
+!src/Shared
 !src/KubernetesLearning.Harness
 !images/workstation
 **/bin

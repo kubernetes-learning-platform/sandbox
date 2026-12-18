@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Handlers;
 using KubernetesLearning.Harness.Transport;
+using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.Harness.Hosting;
@@ -29,11 +30,7 @@ public sealed class FrameRouter(ExecHandler exec)
 
     public async Task WaitForHandlersAsync(TimeSpan limit)
     {
-        try
-        {
-            await Task.WhenAll(running.Keys).WaitAsync(limit);
-        }
-        catch (TimeoutException)
+        if (await Attempt.RunAsync<TimeoutException>(() => Task.WhenAll(running.Keys).WaitAsync(limit)) is not null)
         {
             Log.Warn($"{running.Count} handlers still running after {limit.TotalSeconds:0} s");
         }
@@ -48,13 +45,9 @@ public sealed class FrameRouter(ExecHandler exec)
 
     private static async Task ObserveAsync(Task work, string name)
     {
-        try
+        if (await Attempt.RunAsync<Exception>(() => work) is { } failure)
         {
-            await work;
-        }
-        catch (Exception exception)
-        {
-            Log.Error($"{name} failed: {exception}");
+            Log.Error($"{name} failed: {failure}");
         }
     }
 }
