@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using KubernetesLearning.EnvManager.Diagnostics;
 using KubernetesLearning.EnvManager.Providers;
 
 namespace KubernetesLearning.EnvManager;
@@ -10,7 +11,9 @@ public sealed record EnvManagerSettings(
     IPEndPoint HarnessListen,
     int MaxConcurrent,
     string StateDir,
-    string? ProcessHarnessPath)
+    string? ProcessHarnessPath,
+    string? SysboxNodeImage,
+    string? SysboxWorkstationImage)
 {
     public const string ProviderKey = "Provider";
     public const string GrpcListenKey = "Grpc:Listen";
@@ -18,11 +21,14 @@ public sealed record EnvManagerSettings(
     public const string MaxConcurrentKey = "Sandbox:MaxConcurrent";
     public const string StateDirKey = "StateDir";
     public const string ProcessHarnessPathKey = "Process:HarnessPath";
+    public const string SysboxNodeImageKey = "Sysbox:NodeImage";
+    public const string SysboxWorkstationImageKey = "Sysbox:WorkstationImage";
 
     public const string DefaultGrpcListen = "127.0.0.1:7070";
     public const string DefaultHarnessListen = "127.0.0.1:7071";
     public const int DefaultMaxConcurrent = 1;
     public const string DefaultStateDir = "/var/lib/kubernetes-learning";
+    public const string ImageRegistry = "ghcr.io/kubernetes-learning-platform";
 
     public static EnvManagerSettings Load(IConfiguration configuration)
     {
@@ -33,9 +39,9 @@ public sealed record EnvManagerSettings(
         var provider = Get(ProviderKey) switch
         {
             "Process" => SandboxProviderKind.Process,
-            "Sysbox" or "Qemu" => throw new EnvManagerSettingsException(
-                $"Provider={Get(ProviderKey)} isn't built yet. Use Provider=Process."),
-            null => throw new EnvManagerSettingsException("Set Provider. Process is the only provider so far."),
+            "Sysbox" => SandboxProviderKind.Sysbox,
+            "Qemu" => throw new EnvManagerSettingsException("Provider=Qemu isn't built yet. Use Sysbox or Process."),
+            null => throw new EnvManagerSettingsException("Set Provider to Sysbox or Process."),
             var other => throw new EnvManagerSettingsException($"Provider must be Process, Sysbox or Qemu, not '{other}'."),
         };
 
@@ -69,7 +75,24 @@ public sealed record EnvManagerSettings(
             }
         }
 
-        return new EnvManagerSettings(provider, grpcListen, harnessListen, maxConcurrent, stateDir, harnessPath);
+        string? nodeImage = null;
+        string? workstationImage = null;
+        if (provider == SandboxProviderKind.Sysbox)
+        {
+            if (IPAddress.IsLoopback(harnessListen.Address)
+                || harnessListen.Address.Equals(IPAddress.Any)
+                || harnessListen.Address.Equals(IPAddress.IPv6Any))
+            {
+                throw new EnvManagerSettingsException(
+                    $"Provider=Sysbox needs {Variable(HarnessListenKey)} on one address that sandboxes can reach, such as Docker's bridge address, not {harnessListen}.");
+            }
+
+            nodeImage = Get(SysboxNodeImageKey) ?? $"{ImageRegistry}/sandbox-node:v{EnvManagerVersion.Current}";
+            workstationImage = Get(SysboxWorkstationImageKey) ?? $"{ImageRegistry}/sandbox-workstation:v{EnvManagerVersion.Current}";
+        }
+
+        return new EnvManagerSettings(
+            provider, grpcListen, harnessListen, maxConcurrent, stateDir, harnessPath, nodeImage, workstationImage);
     }
 
     private static IPEndPoint Endpoint(string key, string value) =>

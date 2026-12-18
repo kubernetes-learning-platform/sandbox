@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8) and on nodes, and reports when the cluster is up (sandbox#14), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), and `images/` has the node image (sandbox#12) and the workstation image (sandbox#13). There are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8) and on nodes, and reports when the cluster is up (sandbox#14), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), `images/` has the node image (sandbox#12) and the workstation image (sandbox#13), and the Sysbox provider makes real sandboxes from them (sandbox#15). There are no tests yet.
 
 ---
 
@@ -45,7 +45,7 @@ A sandbox is treated as untrusted, because the learner has shell access to it. I
 
 ## envmgr's gRPC service
 
-One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that only the stack can reach (CALL). Plain HTTP/2 without TLS, since `api` is on the same machine. Built so far: every method below, on the process provider (sandbox#9). The warm pool, the work queue and the other providers come later.
+One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that only the stack can reach (CALL). Plain HTTP/2 without TLS, since `api` is on the same machine. Built so far: every method below (sandbox#9), on the process and Sysbox providers. The work queue and the QEMU provider come later.
 
 | Method | Purpose |
 |---|---|
@@ -56,7 +56,7 @@ One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that
 | `Connect` | Bidirectional `HarnessFrame` stream that `envmgr` relays to and from the harness. The sandbox is named in the `sandbox-id` metadata header. Its response headers come once the stream is attached, so a client knows when it's live. |
 
 - Sandbox IDs are 12 lowercase hex characters. Any other ID is `INVALID_ARGUMENT`, and an unknown one `NOT_FOUND`.
-- A sandbox is `BOOTING` until it's ready: one with no nodes (the process provider) once its harness connects, one with nodes when its harness reports `ClusterStatus` `READY`. It's `FAILED` when the harness reports `FAILED` or when the sandbox stops on its own, such as its harness process exiting. `DESTROYING` lasts until the provider has deleted it. `IN_USE` comes with the work queue.
+- A sandbox is `BOOTING` until it's ready: one with no nodes (the process provider) once its harness connects, one with nodes when its harness reports `ClusterStatus` `READY`. It's `FAILED` when the harness reports `FAILED` or when the sandbox stops on its own: its harness process exits, or its workstation container stops. `DESTROYING` lasts until the provider has deleted it. `IN_USE` comes with the work queue.
 - A failed create removes whatever it made. If that cleanup fails too, the sandbox stays listed as `DESTROYING`, and `DestroySandbox` retries it.
 
 ### Connect and the relay
@@ -82,20 +82,22 @@ One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that
 
 - A token, 32 random bytes in base64url, is made when the sandbox is created and belongs to it until it's destroyed; redials reuse it. `envmgr` stores only its SHA-256, compares in constant time and never logs either.
 - `StateStore` keeps one file per sandbox, `StateDir/sandboxes/<id>.json`, with the ID, the token's hash and the creation time. The folder and the files are set to `0700` and `0600` on every start and write, even when they already exist. A file is written before the provider creates the sandbox and deleted after the provider has deleted it.
-- At start, `envmgr` deletes the state files of sandboxes its provider doesn't list. Re-adopting the ones it does list comes with sandbox#16.
+- At start, `envmgr` deletes the state files of sandboxes its provider doesn't list. The ones it does list are destroyed in the background, until sandbox#16 re-adopts them: they show as `DESTROYING` and count towards `Sandbox__MaxConcurrent` until they're gone, and `envmgr` answers meanwhile.
 
 ### envmgr settings
 
 | Setting | Default | What it is |
 |---|---|---|
-| `Provider` | none | `Process`. `Sysbox` (sandbox#15) and `Qemu` (sandbox#19) aren't built yet; anything else fails at startup. |
+| `Provider` | none | `Sysbox` or `Process`. `Qemu` (sandbox#19) isn't built yet; anything else fails at startup. |
 | `Grpc__Listen` | `127.0.0.1:7070` | The gRPC service's IP address and port |
-| `Harness__Listen` | `127.0.0.1:7071` | The harness endpoint's IP address and port, on a port of its own |
+| `Harness__Listen` | `127.0.0.1:7071` | The harness endpoint's IP address and port, on a port of its own. `Provider=Sysbox` needs one address that sandboxes can reach, and refuses loopback and all addresses. |
 | `Sandbox__MaxConcurrent` | `1` | The most sandboxes at once, counting each one until it's destroyed |
 | `StateDir` | `/var/lib/kubernetes-learning` | Where the `sandboxes/` folder of state files goes |
 | `Process__HarnessPath` | none | With `Provider=Process` only, and required: the harness executable |
+| `Sysbox__NodeImage` | `ghcr.io/kubernetes-learning-platform/sandbox-node:v<envmgr's version>` | With `Provider=Sysbox` only: the node image |
+| `Sysbox__WorkstationImage` | `ghcr.io/kubernetes-learning-platform/sandbox-workstation:v<envmgr's version>` | With `Provider=Sysbox` only: the workstation image |
 
-`RabbitMq__Url`, `Libvirt__Uri`, `Qemu__TemplateImage`, `Qemu__StoragePool`, `Sandbox__Subnet`, `WarmPool__Size` and `Sandbox__MaxLifetime` come with later issues. A missing or invalid setting, or a `StateDir` that can't be created, is named on stderr, and `envmgr` exits with code 2. It logs to the console, with only warnings from ASP.NET Core itself.
+`RabbitMq__Url`, `Libvirt__Uri`, `Qemu__TemplateImage`, `Qemu__StoragePool`, `Sandbox__Subnet`, `WarmPool__Size` and `Sandbox__MaxLifetime` come with later issues. A missing or invalid setting, or a `StateDir` that can't be created, is named on stderr, and `envmgr` exits with code 2. When Docker can't be reached at start, it exits with code 1, so systemd tries again. It logs to the console, with only warnings from ASP.NET Core itself.
 
 ## Work queue
 
@@ -229,11 +231,36 @@ They are files and not env vars on the container, because every process started 
 - **Users:** `learner` and `harness`, with the same uids as on the nodes. Neither has `sudo`, which isn't installed, and there is no Docker. The learner's root is inside the nodes: `ssh cp`, `ssh w1` and `ssh w2` work as either user with its own key, and `sudo` works there. A node's host key is trusted the first time it's seen.
 - **The harness** runs as `harness.service`, as its own user, with `Harness__Nodes` set to the three nodes, and restarts if it stops. With a setting missing it exits with code 2 and stays down, and `journalctl -u harness` names the setting.
 - **kubeconfig:** at boot, `kubeconfig@learner` and `kubeconfig@harness` fetch the cluster's admin kubeconfig from `cp` over ssh, point it at `https://cp:6443`, and write each user's own `~/.kube/config` once the API server answers. They retry every 2 s until then, and never overwrite a config that's there.
-- **The learner's limits:** 512 MiB of memory, one CPU and 256 processes, on systemd's `user-1000.slice` (CALL, until sandbox#15 measures a sandbox). They hold for every login session, so a learner's shell must be started as a login, with `su -l learner` or `sudo -u learner -i`. A plain `sudo -u learner bash` stays in the caller's cgroup and escapes them.
+- **The learner's limits:** 512 MiB of memory, one CPU and 256 processes, on systemd's `user-1000.slice` (CALL). They hold for every login session, so a learner's shell must be started as a login, with `su -l learner` or `sudo -u learner -i`. A plain `sudo -u learner bash` stays in the caller's cgroup and escapes them.
 - **kubectl** is v1.37.4, the version of the nodes' k3s. `setup.sh` pins it with its SHA-256 for each architecture; bump it together with k3s.
 - **Build:** `scripts/build-workstation-image.sh` builds it for this machine's architecture, or another with `--platform`, as `kubelab/workstation:dev` (`--tag` changes it). It compiles the harness as Native AOT inside the build, so it needs `GITHUB_PACKAGES_TOKEN` (see [Packages](#packages)). A release publishes `ghcr.io/kubernetes-learning-platform/sandbox-workstation` for linux/amd64 and linux/arm64, tagged `vX.Y.Z` and with the commit SHA.
 
 **Checked on the staging sandbox host** (2026-12-18, v0.1.6 pulled from GHCR): the workstation and three nodes under `sysbox-runc` on `oracle`, on a network from the sandbox pool. The files went in with `docker cp` from a tar that sets their owners, between `docker create` and `docker start`, so the container needs no key or token mounted from the host. systemd reaches `running` with no failed units, and the harness dials the address in its settings and sends `Hello` with its release version. As `learner`, reading `harness.env`, the harness's environment or its SSH key is refused, and so is stopping the harness. Both users reach all three nodes over ssh, with `sudo` there, and `kubectl` works about 20 s after start; the internet doesn't answer. Going over 512 MiB kills the learner's process, the 257th process is refused, and two busy loops share one CPU, while the harness keeps running. A stopped node doesn't disturb the workstation, and a restarted workstation keeps its kubeconfig and redials.
+
+### The Sysbox provider
+
+`Provider=Sysbox` makes a sandbox from containers on the host's Docker, through the `docker` CLI behind `IDocker`. `envmgr`'s user needs access to Docker, which makes it as powerful as root on that host.
+
+- **What it creates:** the network `kl-sbx-<id>`, then at the same time `kl-sbx-<id>-cp`, `-w1` and `-w2` from the node image and `kl-sbx-<id>-workstation` from the workstation image, all with the `sysbox-runc` runtime and never `--privileged`. Everything carries the label `kubelab.sandbox=<id>`, which is how it's found again.
+- **Never pulled:** it uses images already on the host (`--pull=never`), which the deploy puts there. By default they have `envmgr`'s own version, so the harness inside matches it.
+- **Files:** a sandbox gets its own cluster token and its own two SSH key pairs (ECDSA P-256), made in memory. They go into each container with `docker cp`, from a tar that sets their owners, between `docker create` and `docker start`. So they're never on the host's disk outside the container, in an env var or in a command line. The workstation's files are listed under [The workstation image](#the-workstation-image), and the nodes get the public keys and the cluster token.
+- **Limits** (CALL): 2 GiB of memory, 1.5 CPUs and 4096 processes for each node, 1 GiB, one CPU and 1024 processes for the workstation, with no swap.
+- **Isolation:** a container reaches its own sandbox and `envmgr`'s harness endpoint, nothing else. Docker keeps the sandbox networks apart, and the host's firewall, set up by `infra`'s `envmgr` role, blocks the rest. `--dns=127.0.0.1` leaves Docker's own names (`cp`, `w1`, `w2`) working and stops it forwarding any other name, which would be a way out past the firewall.
+- **The harness address:** every sandbox network has its own gateway, so `Harness__Listen` is Docker's default bridge address, `172.20.0.1` on our hosts. Every sandbox reaches it, and it isn't on a public interface.
+- **When something stops:** a workstation that stops makes the sandbox `FAILED`. A node that stops doesn't, because scenarios stop nodes on purpose.
+- **Destroy** removes everything with the sandbox's label and can be repeated. Stopping a node takes 5 to 10 s, because Sysbox copies its k3s data back into the container first; its `--disable-inner-image-preload` option skips that, and our images don't need the copy.
+
+**Measured on the staging sandbox host** (2026-12-18, `oracle`: 2 arm64 cores, 12 GB):
+
+| | Result |
+|---|---|
+| Memory of one settled sandbox | About 1 GiB in use (`cp` 0.7 GiB, each worker 0.17 GiB, the workstation 13 MiB), up to 2.7 GiB with page cache |
+| CPU of one settled sandbox | About 10 % of one core |
+| `sbx create` until `READY`, alone | About 20 s |
+| Two created at the same time | About 2 min 15 s |
+| Three created at the same time | 4 min 14 s, close to the 5-minute limit |
+
+Booting is what limits the host, not memory: every node unpacks k3s's images, so boots compete for the cores and the disk. So `oracle` runs at most 2 (`Sandbox__MaxConcurrent`, set in `infra`).
 
 ### The process provider
 
@@ -245,7 +272,7 @@ They are files and not env vars on the container, because every process started 
 ### Sandbox network
 
 - With the QEMU provider, sandboxes sit on their own isolated libvirt network (`10.67.0.0/24`), with no route to the internet or the host network. With the Sysbox provider, each session gets its own Docker network under the same rule.
-- `envmgr`'s harness endpoint listens on `10.67.0.1:7071`. It is the **only** address a sandbox can reach. nftables rules (in `platform/deploy/vm/`) drop traffic to the internet, the Tailscale address, the stack and other sandboxes.
+- `envmgr`'s harness endpoint listens on `10.67.0.1:7071` there, and on Docker's bridge address, `172.20.0.1:7071`, with the Sysbox provider. It is the **only** address outside itself that a sandbox can reach. nftables rules (in `platform/deploy/vm/`) drop traffic to the internet, the Tailscale address, the stack and other sandboxes.
 
 ### Reconcile loop
 
@@ -337,7 +364,7 @@ The other scripts start from the same cluster and loop forever too:
 ```
 sandbox/
 ├── src/
-│   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/Process/; later Queue/, Providers/{Sysbox,Qemu}/
+│   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/{Process,Sysbox}/, Diagnostics/; later Queue/, Providers/Qemu/
 │   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Cluster/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
 │   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Real/
 │   └── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/
@@ -401,7 +428,7 @@ Then drive it with `sbx` from another terminal, as the [sbx](#sbx) section shows
    ssh oracle sbx list
    ```
 
-   Until the Sysbox provider exists (sandbox#15), `oracle`'s `envmgr` runs `Provider=Process` too, so its sandboxes are harness processes with no nodes. From then on, each one is a set of Sysbox containers with `cp`, `w1`, `w2` and a workstation.
+   `oracle`'s `envmgr` runs `Provider=Sysbox`, set by `infra`, so each sandbox there is a set of Sysbox containers with `cp`, `w1`, `w2` and a workstation.
 4. **Redeploy or go back:** run `deploy-sandbox.yml` in `infra` by hand with a version, from the Actions tab or with `gh`:
 
    ```bash
@@ -410,7 +437,7 @@ Then drive it with `sbx` from another terminal, as the [sbx](#sbx) section shows
 
 The QEMU path is tested later on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server with KVM.
 
-- envmgr settings are env vars only: `Provider`, `Grpc__Listen`, `Harness__Listen`, `Sandbox__MaxConcurrent`, `StateDir` and `Process__HarnessPath` (see [envmgr settings](#envmgr-settings)).
+- envmgr settings are env vars only: `Provider`, `Grpc__Listen`, `Harness__Listen`, `Sandbox__MaxConcurrent`, `StateDir`, `Process__HarnessPath`, `Sysbox__NodeImage` and `Sysbox__WorkstationImage` (see [envmgr settings](#envmgr-settings)).
 - Harness settings: `Harness__Url`, `Harness__SandboxId`, `Harness__Token` and optionally `Harness__Nodes`, as env vars or in `/etc/kubernetes-learning/harness.env` (see [Harness settings](#harness-settings)).
 
 ## Releases
