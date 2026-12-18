@@ -85,8 +85,8 @@ public sealed partial class SysboxProvider : ISandboxProvider, IAsyncDisposable
     public async Task<IReadOnlyCollection<string>> ListAsync(CancellationToken cancellationToken)
     {
         string[] format = ["--filter", $"label={Label}", "--format", $"{{{{.Label \"{Label}\"}}}}"];
-        var containers = Lines(await RunAsync(["ps", "--all", .. format]));
-        var networks = Lines(await RunAsync(["network", "ls", .. format]));
+        var containers = Lines(await docker.RunAsync(["ps", "--all", .. format], commandTimeout, default, cancellationToken));
+        var networks = Lines(await docker.RunAsync(["network", "ls", .. format], commandTimeout, default, cancellationToken));
         return containers.Concat(networks).Where(SandboxIds.IsValid).ToHashSet(StringComparer.Ordinal);
     }
 
