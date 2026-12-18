@@ -59,6 +59,15 @@ public sealed class StateStore(EnvManagerSettings settings)
         File.Move(temporary, path, overwrite: true);
     }
 
+    public SandboxState? Load(string sandboxId)
+    {
+        var path = PathFor(sandboxId);
+        SandboxState? state = null;
+        Attempt.Run<IOException, UnauthorizedAccessException, JsonException>(
+            () => state = JsonSerializer.Deserialize(File.ReadAllBytes(path), StateJsonContext.Default.SandboxState));
+        return state?.Id == sandboxId && !string.IsNullOrEmpty(state.TokenSha256) ? state : null;
+    }
+
     public void Delete(string sandboxId) => File.Delete(PathFor(sandboxId));
 
     public int RemoveAllExcept(IReadOnlyCollection<string> sandboxIds)

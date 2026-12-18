@@ -14,8 +14,9 @@ public sealed class RelayLink
     private bool apiSeen;
     private long dropped;
 
-    public RelayLink()
+    public RelayLink(bool apiSeen)
     {
+        this.apiSeen = apiSeen;
         ToHarness = Channel.CreateBounded<HarnessFrame>(
             new BoundedChannelOptions(ToHarnessCapacity) { FullMode = BoundedChannelFullMode.Wait });
         ToApi = Channel.CreateBounded<HarnessFrame>(

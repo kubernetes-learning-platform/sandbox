@@ -11,4 +11,6 @@ public interface ISandboxProvider
     Task DestroyAsync(string sandboxId, CancellationToken cancellationToken);
 
     Task<IReadOnlyCollection<string>> ListAsync(CancellationToken cancellationToken);
+
+    void Adopt(string sandboxId);
 }
