@@ -92,6 +92,9 @@ public sealed partial class ProcessProvider : ISandboxProvider, IAsyncDisposable
     public Task<IReadOnlyCollection<string>> ListAsync(CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyCollection<string>>([.. processes.Keys]);
 
+    public void Adopt(string sandboxId) =>
+        throw new ProviderException($"Sandbox {sandboxId} can't be adopted: its harness stopped with envmgr.");
+
     public async ValueTask DisposeAsync()
     {
         foreach (var sandboxId in processes.Keys)

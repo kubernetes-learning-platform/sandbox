@@ -13,7 +13,7 @@ public sealed class SandboxEntry : IDisposable
     private SandboxStatus status;
     private bool removed;
 
-    public SandboxEntry(SandboxState state, IReadOnlyList<string> nodes)
+    public SandboxEntry(SandboxState state, IReadOnlyList<string> nodes, bool adopted = false)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(nodes);
@@ -21,6 +21,7 @@ public sealed class SandboxEntry : IDisposable
         TokenSha256 = state.TokenSha256;
         CreatedAt = state.CreatedAt;
         Nodes = nodes;
+        Link = new RelayLink(apiSeen: adopted);
         Gone = gone.Token;
         status = NewStatus(SandboxPhase.Booting, string.Empty, state.CreatedAt);
     }
@@ -33,7 +34,7 @@ public sealed class SandboxEntry : IDisposable
 
     public IReadOnlyList<string> Nodes { get; }
 
-    public RelayLink Link { get; } = new();
+    public RelayLink Link { get; }
 
     public CancellationToken Gone { get; }
 

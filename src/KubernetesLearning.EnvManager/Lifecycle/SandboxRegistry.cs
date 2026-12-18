@@ -37,17 +37,16 @@ public sealed partial class SandboxRegistry
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         store.EnsureCreated();
-        var leftovers = await provider.ListAsync(cancellationToken);
-        var removed = store.RemoveAllExcept(leftovers);
+        var running = await provider.ListAsync(cancellationToken);
+        var removed = store.RemoveAllExcept(running);
         if (removed > 0)
         {
             LogStaleStateRemoved(logger, removed);
         }
 
-        foreach (var sandboxId in leftovers)
+        foreach (var sandboxId in running)
         {
-            LogLeftoverFound(logger, sandboxId);
-            DestroyLeftover(sandboxId);
+            AdoptOrDestroy(sandboxId);
         }
     }
 
@@ -88,6 +87,7 @@ public sealed partial class SandboxRegistry
             store.Save(state);
             await provider.CreateAsync(new SandboxSpec(entry.Id, token), cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
+            store.Save(state with { Finished = true });
             LogCreated(logger, entry.Id);
             return entry;
         }
@@ -140,15 +140,30 @@ public sealed partial class SandboxRegistry
         }
     }
 
-    private void DestroyLeftover(string sandboxId)
+    private void AdoptOrDestroy(string sandboxId)
     {
-        var state = new SandboxState(sandboxId, SandboxTokens.Hash(SandboxTokens.New()), time.GetUtcNow());
-        var entry = new SandboxEntry(state, provider.Nodes);
-        entry.BeginDestroy("Destroying a sandbox left from before envmgr started.", time.GetUtcNow());
+        var state = store.Load(sandboxId);
+        var entry = new SandboxEntry(
+            state ?? new SandboxState(sandboxId, SandboxTokens.Hash(SandboxTokens.New()), time.GetUtcNow()),
+            provider.Nodes,
+            adopted: true);
         entry.MarkCreated();
         lock (gate)
         {
             sandboxes.Add(entry.Id, entry);
+        }
+
+        if (state is { Finished: true })
+        {
+            provider.Adopt(sandboxId);
+            SetStatus(entry, SandboxPhase.Booting, "envmgr restarted. Waiting for the sandbox's harness.");
+            return;
+        }
+
+        LogLeftoverFound(logger, sandboxId);
+        entry.BeginDestroy("Destroying a sandbox that was never finished or isn't known.", time.GetUtcNow());
+        lock (gate)
+        {
             entry.Destroying = Task.Run(() => DestroyCoreAsync(entry), CancellationToken.None);
         }
     }
@@ -211,7 +226,7 @@ public sealed partial class SandboxRegistry
     [LoggerMessage(Level = LogLevel.Information, Message = "Removed {Count} state files of sandboxes that no longer exist")]
     private static partial void LogStaleStateRemoved(ILogger logger, int count);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Found sandbox {SandboxId}, left from before envmgr started")]
+    [LoggerMessage(Level = LogLevel.Information, Message = "Found sandbox {SandboxId}, which was never finished or isn't known")]
     private static partial void LogLeftoverFound(ILogger logger, string sandboxId);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Created sandbox {SandboxId}")]

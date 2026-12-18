@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8) and on nodes, and reports when the cluster is up (sandbox#14), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), `images/` has the node image (sandbox#12) and the workstation image (sandbox#13), and the Sysbox provider makes real sandboxes from them (sandbox#15). There are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8) and on nodes, and reports when the cluster is up (sandbox#14), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), `images/` has the node image (sandbox#12) and the workstation image (sandbox#13), and the Sysbox provider makes real sandboxes from them (sandbox#15), which outlive a restart of `envmgr` (sandbox#16). There are no tests yet.
 
 ---
 
@@ -81,8 +81,16 @@ One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that
 ### Tokens and the state dir
 
 - A token, 32 random bytes in base64url, is made when the sandbox is created and belongs to it until it's destroyed; redials reuse it. `envmgr` stores only its SHA-256, compares in constant time and never logs either.
-- `StateStore` keeps one file per sandbox, `StateDir/sandboxes/<id>.json`, with the ID, the token's hash and the creation time. The folder and the files are set to `0700` and `0600` on every start and write, even when they already exist. A file is written before the provider creates the sandbox and deleted after the provider has deleted it.
-- At start, `envmgr` deletes the state files of sandboxes its provider doesn't list. The ones it does list are destroyed in the background, until sandbox#16 re-adopts them: they show as `DESTROYING` and count towards `Sandbox__MaxConcurrent` until they're gone, and `envmgr` answers meanwhile.
+- `StateStore` keeps one file per sandbox, `StateDir/sandboxes/<id>.json`, with the ID, the token's hash, the creation time and whether creating it finished. The folder and the files are set to `0700` and `0600` on every start and write, even when they already exist. A file is written before the provider creates the sandbox and deleted after the provider has deleted it.
+- At start, `envmgr` deletes the state files of sandboxes its provider doesn't list. The ones it does list are adopted, as below.
+
+### After a restart
+
+Sandboxes keep running while `envmgr` is down, and nothing is recreated when it's back. For each one the provider lists at start:
+
+- **Known and finished:** its state file says creating it finished. It's adopted with its ID, token and creation time, and is `BOOTING` until its harness redials, within about 30 s, and reports the cluster again. `WatchSandbox` and `Connect` work at once. The first `Connect` counts as a reattach, so the harness gets a `SnapshotRequest`.
+- **Known, but its workstation has stopped:** it's adopted and becomes `FAILED`, as when that happens while `envmgr` runs.
+- **Unknown or never finished:** it has no readable state file, or `envmgr` stopped in the middle of creating it, so nobody has its ID. Its containers can't tell: Docker finishes starting them without `envmgr`. It's destroyed in the background. It shows as `DESTROYING` and counts towards `Sandbox__MaxConcurrent` until it's gone, and `envmgr` answers meanwhile.
 
 ### envmgr settings
 
@@ -248,7 +256,7 @@ They are files and not env vars on the container, because every process started 
 - **Isolation:** a container reaches its own sandbox and `envmgr`'s harness endpoint, nothing else. Docker keeps the sandbox networks apart, and the host's firewall, set up by `infra`'s `envmgr` role, blocks the rest. `--dns=127.0.0.1` leaves Docker's own names (`cp`, `w1`, `w2`) working and stops it forwarding any other name, which would be a way out past the firewall.
 - **The harness address:** every sandbox network has its own gateway, so `Harness__Listen` is Docker's default bridge address, `172.20.0.1` on our hosts. Every sandbox reaches it, and it isn't on a public interface.
 - **When something stops:** a workstation that stops makes the sandbox `FAILED`. A node that stops doesn't, because scenarios stop nodes on purpose.
-- **Destroy** removes everything with the sandbox's label and can be repeated. Stopping a node takes 5 to 10 s, because Sysbox copies its k3s data back into the container first; its `--disable-inner-image-preload` option skips that, and our images don't need the copy.
+- **Destroy** removes everything with the sandbox's label and can be repeated. It takes about 2 s with Sysbox's `--disable-inner-image-preload` option, which `infra` sets. Without it, Sysbox copies each node's k3s data back into the container first, 5 to 10 s a node; our images don't need that copy.
 
 **Measured on the staging sandbox host** (2026-12-18, `oracle`: 2 arm64 cores, 12 GB):
 
@@ -256,9 +264,10 @@ They are files and not env vars on the container, because every process started 
 |---|---|
 | Memory of one settled sandbox | About 1 GiB in use (`cp` 0.7 GiB, each worker 0.17 GiB, the workstation 13 MiB), up to 2.7 GiB with page cache |
 | CPU of one settled sandbox | About 10 % of one core |
-| `sbx create` until `READY`, alone | About 20 s |
-| Two created at the same time | About 2 min 15 s |
+| `sbx create` until `READY`, alone | About 50 s |
+| Two created at the same time | About 1 min 45 s |
 | Three created at the same time | 4 min 14 s, close to the 5-minute limit |
+| `envmgr` restarted with a sandbox running | Answers after about 4 s, and the sandbox is `READY` again after about 8 s |
 
 Booting is what limits the host, not memory: every node unpacks k3s's images, so boots compete for the cores and the disk. So `oracle` runs at most 2 (`Sandbox__MaxConcurrent`, set in `infra`).
 

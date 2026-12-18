@@ -91,6 +91,8 @@ public sealed partial class SysboxProvider : ISandboxProvider, IAsyncDisposable
         return containers.Concat(networks).Where(SandboxIds.IsValid).ToHashSet(StringComparer.Ordinal);
     }
 
+    public void Adopt(string sandboxId) => Watch(sandboxId);
+
     public async ValueTask DisposeAsync()
     {
         foreach (var watch in watches.Values)
