@@ -1,12 +1,15 @@
+using System.Text.RegularExpressions;
+
 namespace KubernetesLearning.Harness;
 
-public sealed record HarnessSettings(Uri Url, string SandboxId, string Token)
+public sealed partial record HarnessSettings(Uri Url, string SandboxId, string Token, IReadOnlyList<string> Nodes)
 {
     public const string DefaultEnvFile = "/etc/kubernetes-learning/harness.env";
     public const string KeyPrefix = "Harness__";
     public const string UrlKey = "Harness__Url";
     public const string SandboxIdKey = "Harness__SandboxId";
     public const string TokenKey = "Harness__Token";
+    public const string NodesKey = "Harness__Nodes";
 
     public static HarnessSettings Load(Func<string, string?> getEnvironmentVariable, string envFilePath)
     {
@@ -37,7 +40,14 @@ public sealed record HarnessSettings(Uri Url, string SandboxId, string Token)
             throw new HarnessSettingsException($"{UrlKey} must be a ws:// or wss:// URL.");
         }
 
-        return new HarnessSettings(uri, sandboxId!, token!);
+        string[] nodes = [.. (Get(NodesKey) ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
+        if (!nodes.All(node => NodeName().IsMatch(node)))
+        {
+            throw new HarnessSettingsException($"{NodesKey} must be a comma-separated list of host names, such as cp,w1,w2.");
+        }
+
+        return new HarnessSettings(uri, sandboxId!, token!, nodes);
     }
 
     public override string ToString() => $"HarnessSettings {{ Url = {Url}, SandboxId = {SandboxId} }}";
@@ -78,6 +88,9 @@ public sealed record HarnessSettings(Uri Url, string SandboxId, string Token)
 
         return values;
     }
+
+    [GeneratedRegex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?\\z")]
+    private static partial Regex NodeName();
 
     private static string Unquote(string value) =>
         value.Length >= 2 && value[0] is '"' or '\'' && value[^1] == value[0] ? value[1..^1] : value;

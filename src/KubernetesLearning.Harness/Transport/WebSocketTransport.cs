@@ -21,12 +21,16 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
 
     private readonly Backoff backoff = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), Random.Shared);
 
-    public async Task RunAsync(Func<HarnessFrame, HarnessConnection, Task> onFrame, CancellationToken cancellationToken)
+    public async Task RunAsync(
+        Func<HarnessConnection, Task> onConnected,
+        Func<HarnessFrame, HarnessConnection, Task> onFrame,
+        CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(onConnected);
         ArgumentNullException.ThrowIfNull(onFrame);
         while (!cancellationToken.IsCancellationRequested)
         {
-            var uptime = await ConnectAndServeAsync(onFrame, cancellationToken);
+            var uptime = await ConnectAndServeAsync(onConnected, onFrame, cancellationToken);
             if (cancellationToken.IsCancellationRequested)
             {
                 return;
@@ -51,6 +55,7 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
     }
 
     private async Task<TimeSpan> ConnectAndServeAsync(
+        Func<HarnessConnection, Task> onConnected,
         Func<HarnessFrame, HarnessConnection, Task> onFrame,
         CancellationToken cancellationToken)
     {
@@ -91,6 +96,7 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
 
         var sending = SendLoopAsync(socket, outgoing.Reader, closing.Token);
         var receiving = ReceiveLoopAsync(socket, frame => onFrame(frame, connection), closing.Token);
+        var reporting = onConnected(connection);
         var first = await Task.WhenAny(sending, receiving);
 
         await closing.CancelAsync();
@@ -108,6 +114,7 @@ public sealed class WebSocketTransport(HarnessSettings settings, TimeProvider ti
 
         socket.Abort();
         await receiving;
+        await reporting;
 
         if (!cancellationToken.IsCancellationRequested)
         {

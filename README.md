@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), and `images/` has the node image (sandbox#12) and the workstation image (sandbox#13). There are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8) and on nodes, and reports when the cluster is up (sandbox#14), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), and `images/` has the node image (sandbox#12) and the workstation image (sandbox#13). There are no tests yet.
 
 ---
 
@@ -110,7 +110,7 @@ One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that
 
 ## Harness
 
-One connection, one frame router. Built so far: the connection and `Exec` on the workstation (sandbox#8). The rest of this list is planned.
+One connection, one frame router. Built so far: the connection, `Exec` (sandbox#8, sandbox#14) and the cluster's readiness (sandbox#14). The rest of this list is planned.
 
 - **Connection:** reads `Harness__Url`, `Harness__SandboxId` and `Harness__Token` (from `/etc/kubernetes-learning/harness.env`, readable only by the `harness` user, or from env vars in the process provider), dials `envmgr`'s WebSocket endpoint and sends `Hello{sandboxId, token, version}`. One `HarnessFrame` per binary message.
 - **Handlers:** `Exec`, `Pty`, `File`, `Fault`, `Check`. `Exec` runs a command on the workstation, or on a node through `ssh <node>`. `Check` runs a scenario's `resource`, `http` and `command` checks inside the sandbox.
@@ -126,6 +126,7 @@ One connection, one frame router. Built so far: the connection and `Exec` on the
 | `Harness__Url` | `envmgr`'s harness endpoint, `ws://` or `wss://` |
 | `Harness__SandboxId` | The sandbox this harness belongs to |
 | `Harness__Token` | The sandbox's own token, sent in `Hello` and never logged |
+| `Harness__Nodes` | Optional: the cluster's node names, separated by commas. The workstation image sets `cp,w1,w2` in `harness.service`, so a provider doesn't. Without it the sandbox has no nodes, as on the process provider. |
 
 Environment variables win over `/etc/kubernetes-learning/harness.env`, which holds `KEY=VALUE` lines (`#` starts a comment, values may be quoted). If a setting is missing, the harness names it and exits with code 2. It logs one line per event to stderr. On SIGINT or SIGTERM it closes the connection, waits up to 5 s for its running commands to be killed, and exits.
 
@@ -140,14 +141,24 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 
 ### Exec
 
-- Runs `argv` directly, with no shell, as the harness's own user, in `$HOME`, with the `Harness__*` variables removed from its environment. `stdin` is written, then closed.
+- On the workstation: runs `argv` directly, with no shell, as the harness's own user, in `$HOME`, with the `Harness__*` variables removed from its environment. `stdin` is written, then closed.
 - `argv[0]` is looked up like a shell does: a name with a `/` relative to `$HOME`, any other name in the absolute directories of `PATH` only. Never in the harness's own folder or working directory.
 - Removing `Harness__*` is hygiene, not a boundary: commands run as the harness user, who can read the token. Which user runs the helper's commands is decided with the helper.
+- On a node: runs `ssh <node> <argv>` as the harness's own user, with the image's ssh settings. `ssh` hands the node's shell one string, so every argument is quoted and arrives as it was sent. A program the node doesn't have ends with exit code 127.
+- `ssh` exits with 255 when it fails, and so can a command. The harness sends ssh's debug log to a temporary file, and only reports a lost node when that log has no exit status from the command.
 - Streams stdout and stderr as `ExecOutput` chunks of up to 16 KiB, then sends `ExecExit` with the exit code and duration, always last. Several commands can run at once.
-- Without `ExecRequest.timeout` the timeout is 60 s; when it's set, it must be more than 0 and at most 60 minutes. On timeout, the whole process tree is killed.
+- Without `ExecRequest.timeout` the timeout is 60 s; when it's set, it must be more than 0 and at most 60 minutes. On timeout, the whole process tree is killed. On a node that ends `ssh`, and a command that neither reads nor writes can run on there until it finishes.
 - If the process has exited but a background child still holds its output open, `ExecExit` follows after 2 s.
-- `ExecExit.error`: a missing target, an empty `argv`, an argument with a NUL character, a timeout out of range, or a program that can't be found or started is `INVALID_ARGUMENT`; a timeout is `UNAVAILABLE` and retryable; a node target is `UNAVAILABLE` until sandbox#14; a failure inside the harness is `INTERNAL`, after the process tree is killed.
+- `ExecExit.error`: a missing target, an empty `argv`, an argument with a NUL character, a timeout out of range, or a program that can't be found or started is `INVALID_ARGUMENT`; a timeout is `UNAVAILABLE` and retryable, and so is a node that can't be reached or is lost while the command runs; a node that isn't in `Harness__Nodes` is `NOT_FOUND`; a failure inside the harness is `INTERNAL`, after the process tree is killed.
 - When the connection drops, every command started on it is killed and nothing more is sent for it. A request that arrives just as its connection closes isn't started.
+
+### Cluster readiness
+
+`ClusterBootstrap` runs `kubectl get nodes` every 2 s from the harness's start until every node in `Harness__Nodes` is Ready, then sends `ClusterStatus` with phase `READY`. After 5 minutes (CALL) it sends `FAILED` instead, with the nodes that aren't Ready, or that they couldn't be listed at all. Until then the harness logs why `kubectl` fails, once per reason. It then stops polling: a node that goes down later is the learner's to fix, not a failed sandbox.
+
+- The result is sent again on every new connection, so an `envmgr` that restarted learns it too.
+- A cluster that came up is remembered in `~/.cluster-ready`, so a harness that restarts while a node is down still reports `READY`.
+- Without `Harness__Nodes` nothing is polled or sent.
 
 ## sbx
 
@@ -216,7 +227,7 @@ docker exec kl-try-cp k3s kubectl get nodes
 They are files and not env vars on the container, because every process started with `docker exec` gets the container's env vars, the token with them.
 
 - **Users:** `learner` and `harness`, with the same uids as on the nodes. Neither has `sudo`, which isn't installed, and there is no Docker. The learner's root is inside the nodes: `ssh cp`, `ssh w1` and `ssh w2` work as either user with its own key, and `sudo` works there. A node's host key is trusted the first time it's seen.
-- **The harness** runs as `harness.service`, as its own user, and restarts if it stops. With a setting missing it exits with code 2 and stays down, and `journalctl -u harness` names the setting.
+- **The harness** runs as `harness.service`, as its own user, with `Harness__Nodes` set to the three nodes, and restarts if it stops. With a setting missing it exits with code 2 and stays down, and `journalctl -u harness` names the setting.
 - **kubeconfig:** at boot, `kubeconfig@learner` and `kubeconfig@harness` fetch the cluster's admin kubeconfig from `cp` over ssh, point it at `https://cp:6443`, and write each user's own `~/.kube/config` once the API server answers. They retry every 2 s until then, and never overwrite a config that's there.
 - **The learner's limits:** 512 MiB of memory, one CPU and 256 processes, on systemd's `user-1000.slice` (CALL, until sandbox#15 measures a sandbox). They hold for every login session, so a learner's shell must be started as a login, with `su -l learner` or `sudo -u learner -i`. A plain `sudo -u learner bash` stays in the caller's cgroup and escapes them.
 - **kubectl** is v1.37.4, the version of the nodes' k3s. `setup.sh` pins it with its SHA-256 for each architecture; bump it together with k3s.
@@ -327,7 +338,7 @@ The other scripts start from the same cluster and loop forever too:
 sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/Process/; later Queue/, Providers/{Sysbox,Qemu}/
-│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
+│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Cluster/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
 │   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Real/
 │   └── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/
 ├── tests/                                 # from Milestone 2 or 3
@@ -400,7 +411,7 @@ Then drive it with `sbx` from another terminal, as the [sbx](#sbx) section shows
 The QEMU path is tested later on `home-sbx`, a nested Ubuntu VM on a small home Proxmox server with KVM.
 
 - envmgr settings are env vars only: `Provider`, `Grpc__Listen`, `Harness__Listen`, `Sandbox__MaxConcurrent`, `StateDir` and `Process__HarnessPath` (see [envmgr settings](#envmgr-settings)).
-- Harness settings: `Harness__Url`, `Harness__SandboxId`, `Harness__Token`, as env vars or in `/etc/kubernetes-learning/harness.env` (see [Harness settings](#harness-settings)).
+- Harness settings: `Harness__Url`, `Harness__SandboxId`, `Harness__Token` and optionally `Harness__Nodes`, as env vars or in `/etc/kubernetes-learning/harness.env` (see [Harness settings](#harness-settings)).
 
 ## Releases
 

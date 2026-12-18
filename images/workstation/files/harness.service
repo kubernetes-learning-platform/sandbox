@@ -5,6 +5,7 @@ After=network-online.target
 
 [Service]
 User=harness
+Environment=Harness__Nodes=cp,w1,w2
 ExecStart=/usr/local/bin/harness
 Restart=always
 RestartSec=2s
