@@ -31,9 +31,22 @@ jobs:
       context: images/node
       version: ${{ needs.release.outputs.version }}
 
+  workstation-image:
+    name: Workstation image
+    needs: release
+    if: needs.release.outputs.version != ''
+    permissions:
+      contents: read
+      packages: write
+    uses: kubernetes-learning-platform/platform/.github/workflows/container-publish.yml@main
+    with:
+      image: sandbox-workstation
+      dockerfile: images/workstation/Dockerfile
+      version: ${{ needs.release.outputs.version }}
+
   deploy:
     name: Deploy to staging
-    needs: [release, node-image]
+    needs: [release, node-image, workstation-image]
     if: needs.release.outputs.version != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
