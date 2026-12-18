@@ -3,13 +3,14 @@ using System.Diagnostics;
 using System.Globalization;
 using Google.Protobuf;
 using KubernetesLearning.Harness.Diagnostics;
+using KubernetesLearning.Harness.Processes;
 using KubernetesLearning.Harness.Transport;
 using KubernetesLearning.V1;
 using Duration = Google.Protobuf.WellKnownTypes.Duration;
 
 namespace KubernetesLearning.Harness.Handlers;
 
-public sealed class ExecHandler(TimeProvider time)
+public sealed class ExecHandler(IReadOnlyList<string> nodes, TimeProvider time)
 {
     public const int ChunkBytes = 16 * 1024;
 
@@ -31,10 +32,11 @@ public sealed class ExecHandler(TimeProvider time)
             return;
         }
 
-        if (request.Target.MachineCase == Target.MachineOneofCase.Node)
+        var onNode = request.Target.MachineCase == Target.MachineOneofCase.Node;
+        if (onNode && !nodes.Contains(request.Target.Node))
         {
-            await SendFailureAsync(connection, request, started, ErrorCode.Unavailable,
-                "Commands on cluster nodes aren't supported yet.", retryable: false);
+            await SendFailureAsync(connection, request, started, ErrorCode.NotFound,
+                $"There is no node named '{request.Target.Node}'.", retryable: false);
             return;
         }
 
@@ -60,12 +62,25 @@ public sealed class ExecHandler(TimeProvider time)
             return;
         }
 
-        var info = StartInfo(request);
-        info.Environment.TryGetValue("PATH", out var path);
-        if (ResolveProgram(request.Argv[0], info.WorkingDirectory, path) is not { } program)
+        SshCommand? nodeCommand;
+        try
+        {
+            nodeCommand = onNode ? new SshCommand(request.Target.Node, request.Argv) : null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Log.Error($"exec {request.RequestId}: couldn't create ssh's log file: {exception.Message}");
+            await SendFailureAsync(connection, request, started, ErrorCode.Internal,
+                "The harness couldn't prepare the command.", retryable: true);
+            return;
+        }
+
+        using var ssh = nodeCommand;
+        var argv = ssh?.Argv ?? request.Argv;
+        if (ChildProcess.Prepare(argv) is not { } info)
         {
             await SendFailureAsync(connection, request, started, ErrorCode.InvalidArgument,
-                $"Couldn't find {request.Argv[0]}.", retryable: false);
+                $"Couldn't find {argv[0]}.", retryable: false);
             return;
         }
 
@@ -75,7 +90,6 @@ public sealed class ExecHandler(TimeProvider time)
             return;
         }
 
-        info.FileName = program;
         using var process = new Process { StartInfo = info };
         try
         {
@@ -84,18 +98,18 @@ public sealed class ExecHandler(TimeProvider time)
         catch (Exception exception) when (exception is Win32Exception or ArgumentException or InvalidOperationException)
         {
             await SendFailureAsync(connection, request, started, ErrorCode.InvalidArgument,
-                $"Couldn't start {request.Argv[0]}.", retryable: false);
+                $"Couldn't start {argv[0]}.", retryable: false);
             return;
         }
 
-        Log.Info($"exec {request.RequestId}: started {program}");
+        Log.Info($"exec {request.RequestId}: started {request.Argv[0]} on {(onNode ? request.Target.Node : "the workstation")}");
         try
         {
-            await SuperviseAsync(process, request, connection, timeout, started);
+            await SuperviseAsync(process, ssh, request, connection, timeout, started);
         }
         catch (Exception exception)
         {
-            Kill(process);
+            ChildProcess.Kill(process);
             Log.Error($"exec {request.RequestId}: failed: {exception}");
             await SendFailureAsync(connection, request, started, ErrorCode.Internal,
                 "The harness failed while running the command.", retryable: true);
@@ -104,6 +118,7 @@ public sealed class ExecHandler(TimeProvider time)
 
     private async Task SuperviseAsync(
         Process process,
+        SshCommand? ssh,
         ExecRequest request,
         HarnessConnection connection,
         TimeSpan timeout,
@@ -128,7 +143,7 @@ public sealed class ExecHandler(TimeProvider time)
         catch (OperationCanceledException)
         {
             killed = true;
-            Kill(process);
+            ChildProcess.Kill(process);
         }
 
         try
@@ -156,6 +171,12 @@ public sealed class ExecHandler(TimeProvider time)
             await SendFailureAsync(connection, request, started, ErrorCode.Unavailable,
                 string.Create(CultureInfo.InvariantCulture, $"The command didn't finish within {timeout.TotalSeconds:0.###} s."),
                 retryable: true);
+            return;
+        }
+
+        if (ssh?.ConnectionFailure(process.ExitCode) is { } failure)
+        {
+            await SendFailureAsync(connection, request, started, ErrorCode.Unavailable, failure, retryable: true);
             return;
         }
 
@@ -197,64 +218,6 @@ public sealed class ExecHandler(TimeProvider time)
         timeout = value;
         return true;
     }
-
-    private static ProcessStartInfo StartInfo(ExecRequest request)
-    {
-        var info = new ProcessStartInfo
-        {
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var argument in request.Argv.Skip(1))
-        {
-            info.ArgumentList.Add(argument);
-        }
-
-        var home = Environment.GetEnvironmentVariable("HOME");
-        info.WorkingDirectory = !string.IsNullOrEmpty(home) && Directory.Exists(home)
-            ? home
-            : Environment.CurrentDirectory;
-
-        foreach (var key in info.Environment.Keys
-            .Where(key => key.StartsWith(HarnessSettings.KeyPrefix, StringComparison.Ordinal))
-            .ToList())
-        {
-            info.Environment.Remove(key);
-        }
-
-        return info;
-    }
-
-    private static string? ResolveProgram(string program, string workingDirectory, string? path)
-    {
-        if (program.Contains('/', StringComparison.Ordinal))
-        {
-            var full = Path.GetFullPath(program, workingDirectory);
-            return File.Exists(full) ? full : null;
-        }
-
-        foreach (var directory in (path ?? string.Empty).Split(':', StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (!Path.IsPathRooted(directory))
-            {
-                continue;
-            }
-
-            var candidate = Path.Combine(directory, program);
-            if (File.Exists(candidate) && IsExecutable(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        return null;
-    }
-
-    private static bool IsExecutable(string file) =>
-        OperatingSystem.IsWindows()
-        || (File.GetUnixFileMode(file) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
 
     private static async Task PumpAsync(
         Stream output,
@@ -316,22 +279,6 @@ public sealed class ExecHandler(TimeProvider time)
             }
             catch (IOException)
             {
-            }
-        }
-    }
-
-    private static void Kill(Process process)
-    {
-        try
-        {
-            process.Kill(entireProcessTree: true);
-            process.WaitForExit(drainLimit);
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception or AggregateException)
-        {
-            if (exception is AggregateException)
-            {
-                Log.Warn($"couldn't kill every process of {process.Id}: {exception.Message}");
             }
         }
     }

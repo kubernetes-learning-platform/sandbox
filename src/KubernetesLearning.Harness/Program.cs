@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using KubernetesLearning.Harness;
+using KubernetesLearning.Harness.Cluster;
 using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Handlers;
 using KubernetesLearning.Harness.Hosting;
@@ -28,9 +29,12 @@ catch (HarnessSettingsException exception)
 }
 
 Log.Info($"harness {HarnessVersion.Current} for sandbox {settings.SandboxId}");
+var readyFile = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ClusterBootstrap.ReadyFileName);
 var host = new HarnessHost(
     new WebSocketTransport(settings, TimeProvider.System),
-    new FrameRouter(new ExecHandler(TimeProvider.System)));
+    new FrameRouter(new ExecHandler(settings.Nodes, TimeProvider.System)),
+    new ClusterBootstrap(settings.Nodes, readyFile, TimeProvider.System));
 await host.RunAsync(stopping.Token);
 Log.Info("harness stopped");
 return 0;
