@@ -24,6 +24,7 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
     ];
 
     private readonly TaskCompletionSource<ClusterStatus> finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private string? lastProblem;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -62,7 +63,7 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
 
         var limit = string.Create(CultureInfo.InvariantCulture, $"{BootTimeout.TotalMinutes:0} minutes");
         Finish(ClusterPhase.Failed, ready is null
-            ? $"The cluster's API server didn't answer within {limit}."
+            ? $"Couldn't list the cluster's nodes within {limit}."
             : $"Not Ready after {limit}: {string.Join(", ", nodes.Where(node => !ready.Contains(node)))}.");
     }
 
@@ -104,6 +105,7 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
     {
         if (ChildProcess.Prepare(getNodes) is not { } info)
         {
+            LogProblem("kubectl isn't on the PATH");
             return null;
         }
 
@@ -117,18 +119,35 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
             var output = process.StandardOutput.ReadToEndAsync(stopping.Token);
             var errors = process.StandardError.ReadToEndAsync(stopping.Token);
             await Task.WhenAll(output, errors, process.WaitForExitAsync(stopping.Token));
-            return process.ExitCode == 0 ? ParseReady(await output) : null;
+            if (process.ExitCode == 0)
+            {
+                return ParseReady(await output);
+            }
+
+            var error = (await errors).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            LogProblem(error.LastOrDefault() ?? $"kubectl exited with {process.ExitCode}");
+            return null;
         }
         catch (OperationCanceledException)
         {
             ChildProcess.Kill(process);
             cancellationToken.ThrowIfCancellationRequested();
+            LogProblem($"kubectl didn't finish within {pollTimeout.TotalSeconds:0} s");
             return null;
         }
         catch (Exception exception) when (exception is Win32Exception or IOException)
         {
-            Log.Warn($"couldn't run kubectl: {exception.Message}");
+            LogProblem(exception.Message);
             return null;
+        }
+    }
+
+    private void LogProblem(string problem)
+    {
+        if (problem != lastProblem)
+        {
+            lastProblem = problem;
+            Log.Warn($"can't list the cluster's nodes yet: {problem}");
         }
     }
 

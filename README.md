@@ -154,7 +154,7 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 
 ### Cluster readiness
 
-`ClusterBootstrap` runs `kubectl get nodes` every 2 s from the harness's start until every node in `Harness__Nodes` is Ready, then sends `ClusterStatus` with phase `READY`. After 5 minutes (CALL) it sends `FAILED` instead, with the nodes that aren't Ready, or that the API server never answered. It then stops polling: a node that goes down later is the learner's to fix, not a failed sandbox.
+`ClusterBootstrap` runs `kubectl get nodes` every 2 s from the harness's start until every node in `Harness__Nodes` is Ready, then sends `ClusterStatus` with phase `READY`. After 5 minutes (CALL) it sends `FAILED` instead, with the nodes that aren't Ready, or that they couldn't be listed at all. Until then the harness logs why `kubectl` fails, once per reason. It then stops polling: a node that goes down later is the learner's to fix, not a failed sandbox.
 
 - The result is sent again on every new connection, so an `envmgr` that restarted learns it too.
 - A cluster that came up is remembered in `~/.cluster-ready`, so a harness that restarts while a node is down still reports `READY`.
