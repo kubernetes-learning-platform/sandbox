@@ -1,4 +1,5 @@
 using KubernetesLearning.Harness.Diagnostics;
+using KubernetesLearning.Shared;
 
 namespace KubernetesLearning.Harness.Processes;
 
@@ -44,13 +45,9 @@ public sealed class SshCommand : IDisposable
 
     public void Dispose()
     {
-        try
+        if (Attempt.Run<IOException, UnauthorizedAccessException>(() => File.Delete(logFile)) is { } failure)
         {
-            File.Delete(logFile);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            Log.Warn($"couldn't delete {logFile}: {exception.Message}");
+            Log.Warn($"couldn't delete {logFile}: {failure.Message}");
         }
     }
 

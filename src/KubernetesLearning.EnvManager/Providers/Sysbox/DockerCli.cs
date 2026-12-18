@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using KubernetesLearning.Shared;
 using SystemProcess = System.Diagnostics.Process;
 
 namespace KubernetesLearning.EnvManager.Providers.Sysbox;
@@ -28,54 +29,44 @@ public sealed class DockerCli(TimeProvider time) : IDocker
         using var process = new SystemProcess { StartInfo = startInfo };
         using var limit = new CancellationTokenSource(timeout, time);
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
-        try
+        var output = string.Empty;
+        var errors = string.Empty;
+        var failure = await Attempt.RunAsync<Win32Exception, OperationCanceledException>(async () =>
         {
             process.Start();
-            var output = process.StandardOutput.ReadToEndAsync(stopping.Token);
-            var errors = process.StandardError.ReadToEndAsync(stopping.Token);
+            var reading = Task.WhenAll(
+                process.StandardOutput.ReadToEndAsync(stopping.Token),
+                process.StandardError.ReadToEndAsync(stopping.Token));
             await WriteAsync(process.StandardInput.BaseStream, input, stopping.Token);
-            await Task.WhenAll(output, errors, process.WaitForExitAsync(stopping.Token));
-            if (process.ExitCode == 0)
-            {
-                return await output;
-            }
+            await Task.WhenAll(reading, process.WaitForExitAsync(stopping.Token));
+            (output, errors) = ((await reading)[0], (await reading)[1]);
+        });
+        if (failure is Win32Exception)
+        {
+            throw new ProviderException($"Couldn't run docker: {failure.Message}", failure);
+        }
 
-            var reason = (await errors).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            throw new ProviderException(
-                $"docker {arguments[0]} failed: {reason.LastOrDefault() ?? $"exit code {process.ExitCode}"}");
-        }
-        catch (Win32Exception exception)
+        if (failure is not null)
         {
-            throw new ProviderException($"Couldn't run docker: {exception.Message}", exception);
-        }
-        catch (OperationCanceledException)
-        {
-            Kill(process);
+            Attempt.Run<InvalidOperationException, Win32Exception>(() => process.Kill(entireProcessTree: true));
             cancellationToken.ThrowIfCancellationRequested();
             throw new ProviderException($"docker {arguments[0]} didn't finish within {timeout.TotalSeconds:0} s.");
         }
+
+        if (process.ExitCode == 0)
+        {
+            return output;
+        }
+
+        var reason = errors.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        throw new ProviderException(
+            $"docker {arguments[0]} failed: {reason.LastOrDefault() ?? $"exit code {process.ExitCode}"}");
     }
 
-    private static async Task WriteAsync(Stream stream, ReadOnlyMemory<byte> input, CancellationToken cancellationToken)
-    {
-        try
+    private static async Task WriteAsync(Stream stream, ReadOnlyMemory<byte> input, CancellationToken cancellationToken) =>
+        await Attempt.RunAsync<IOException>(async () =>
         {
             await stream.WriteAsync(input, cancellationToken);
             await stream.DisposeAsync();
-        }
-        catch (IOException)
-        {
-        }
-    }
-
-    private static void Kill(SystemProcess process)
-    {
-        try
-        {
-            process.Kill(entireProcessTree: true);
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception)
-        {
-        }
-    }
+        });
 }

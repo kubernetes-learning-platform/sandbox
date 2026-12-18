@@ -1,6 +1,7 @@
 using System.Threading.Channels;
 using Google.Protobuf;
 using KubernetesLearning.SandboxClient.Fakes.Scripts;
+using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 using Duration = Google.Protobuf.WellKnownTypes.Duration;
 
@@ -188,38 +189,34 @@ public sealed class FakeSandboxSession : ISandboxSession
 
     private async Task RunAsync(CancellationToken cancellationToken)
     {
-        if (script.Steps.Count == 0)
+        if (script.Steps.Count > 0)
         {
-            return;
+            await Attempt.UnlessCancelledAsync(() => PlayAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
         }
+    }
 
-        try
+    private async Task PlayAsync(CancellationToken cancellationToken)
+    {
+        while (true)
         {
-            while (true)
+            foreach (var step in script.Steps)
             {
-                foreach (var step in script.Steps)
+                await Task.Delay(step.Delay, time, cancellationToken).ConfigureAwait(false);
+                lock (gate)
                 {
-                    await Task.Delay(step.Delay, time, cancellationToken).ConfigureAwait(false);
-                    lock (gate)
+                    var now = time.GetUtcNow();
+                    var events = step.Apply(cluster, now);
+                    if (cluster.Commit(now) is { } diff)
                     {
-                        var now = time.GetUtcNow();
-                        var events = step.Apply(cluster, now);
-                        if (cluster.Commit(now) is { } diff)
-                        {
-                            Push(new HarnessFrame { Diff = diff }, now);
-                        }
+                        Push(new HarnessFrame { Diff = diff }, now);
+                    }
 
-                        foreach (var clusterEvent in events)
-                        {
-                            Push(new HarnessFrame { ClusterEvent = clusterEvent }, now);
-                        }
+                    foreach (var clusterEvent in events)
+                    {
+                        Push(new HarnessFrame { ClusterEvent = clusterEvent }, now);
                     }
                 }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            return;
         }
     }
 

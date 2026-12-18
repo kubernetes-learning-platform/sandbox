@@ -59,24 +59,26 @@ public static class SbxCli
                 var other => throw new UsageException($"There is no command '{other}'."),
             };
         }
-        catch (UsageException exception)
+        catch (Exception failure) when (failure is UsageException or RpcException
+            || (failure is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
-            await error.WriteLineAsync($"sbx: {exception.Message}");
-            await error.WriteLineAsync(Usage);
-            return UsageError;
+            return await ExplainAsync(failure, error, cancellationToken);
         }
-        catch (RpcException exception) when (exception.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+    }
+
+    private static async Task<int> ExplainAsync(Exception failure, TextWriter error, CancellationToken cancellationToken)
+    {
+        switch (failure)
         {
-            return Interrupted;
-        }
-        catch (RpcException exception)
-        {
-            await error.WriteLineAsync($"sbx: {exception.StatusCode}: {exception.Status.Detail}");
-            return Failure;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            return Interrupted;
+            case UsageException:
+                await error.WriteLineAsync($"sbx: {failure.Message}");
+                await error.WriteLineAsync(Usage);
+                return UsageError;
+            case RpcException refused when refused.StatusCode != StatusCode.Cancelled || !cancellationToken.IsCancellationRequested:
+                await error.WriteLineAsync($"sbx: {refused.StatusCode}: {refused.Status.Detail}");
+                return Failure;
+            default:
+                return Interrupted;
         }
     }
 

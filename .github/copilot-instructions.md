@@ -33,6 +33,7 @@ This repo runs the disposable per-session lab of kubernetes-learning-platform, a
 - **Both architectures.** Binaries ship for linux-x64 and linux-arm64. Flag x64-only assumptions.
 - Config is env vars only; the README lists them. envmgr: `Provider` (`Sysbox` or `Process`), `Grpc__Listen`, `Harness__Listen`, `Sandbox__MaxConcurrent`, `StateDir`, `Process__HarnessPath`, `Sysbox__NodeImage`, `Sysbox__WorkstationImage`. The harness: `Harness__Url`, `Harness__SandboxId`, `Harness__Token`, and `Harness__Nodes`, which the workstation image sets.
 - envmgr logs through `[LoggerMessage]` source-generated methods; CA1848 is an error.
+- **Errors.** Flag a `try`/`catch` for an expected failure; it goes through `Attempt` (`src/Shared/`), which names the exceptions it expects. A `catch` is fine only at a program's top level, in `ErrorInterceptor`, and where code undoes something and rethrows.
 - **Comments and names.** Flag `///` doc comments in hand-written code (gRPC methods are documented in the `.proto` files) and private fields with a `_` prefix.
 
 ## Project-wide rules

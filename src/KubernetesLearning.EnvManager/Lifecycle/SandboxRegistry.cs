@@ -1,4 +1,5 @@
 using KubernetesLearning.EnvManager.Providers;
+using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.EnvManager.Lifecycle;
@@ -175,16 +176,16 @@ public sealed partial class SandboxRegistry
     private async Task RemoveFailedCreateAsync(SandboxEntry entry)
     {
         entry.BeginDestroy("Creating the sandbox failed.", time.GetUtcNow());
-        try
+        var failure = await Attempt.RunAsync<Exception>(async () =>
         {
             await provider.DestroyAsync(entry.Id, CancellationToken.None);
             store.Delete(entry.Id);
             Forget(entry);
-        }
-        catch (Exception exception)
+        });
+        if (failure is not null)
         {
-            LogCleanupFailed(logger, exception, entry.Id);
-            entry.BeginDestroy($"Cleaning up after the failed create failed: {exception.Message}", time.GetUtcNow());
+            LogCleanupFailed(logger, failure, entry.Id);
+            entry.BeginDestroy($"Cleaning up after the failed create failed: {failure.Message}", time.GetUtcNow());
         }
     }
 

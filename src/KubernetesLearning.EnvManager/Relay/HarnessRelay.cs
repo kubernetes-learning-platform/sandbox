@@ -1,5 +1,6 @@
 using Grpc.Core;
 using KubernetesLearning.EnvManager.Lifecycle;
+using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.EnvManager.Relay;
@@ -78,28 +79,30 @@ public sealed partial class HarnessRelay(SandboxRegistry registry, IHostApplicat
         RpcException? invalid = null;
         try
         {
-            await attachment.PreviousStopped.WaitAsync(stop.Token);
-            var dropped = link.TakeDropped();
-            if (dropped > 0)
-            {
-                LogDropped(logger, dropped, entry.Id);
-            }
+            await Attempt.UnlessCancelledAsync(
+                async () =>
+                {
+                    await attachment.PreviousStopped.WaitAsync(stop.Token);
+                    var dropped = link.TakeDropped();
+                    if (dropped > 0)
+                    {
+                        LogDropped(logger, dropped, entry.Id);
+                    }
 
-            await attached();
-            LogApiAttached(logger, entry.Id);
-            var reading = ReadFromApiAsync(link, requests, attachment.Reattach, stop);
-            try
-            {
-                await WriteToApiAsync(link, responses, stop.Token);
-            }
-            finally
-            {
-                await stop.CancelAsync();
-                invalid = await reading;
-            }
-        }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
-        {
+                    await attached();
+                    LogApiAttached(logger, entry.Id);
+                    var reading = ReadFromApiAsync(link, requests, attachment.Reattach, stop);
+                    try
+                    {
+                        await WriteToApiAsync(link, responses, stop.Token);
+                    }
+                    finally
+                    {
+                        await stop.CancelAsync();
+                        invalid = await reading;
+                    }
+                },
+                stop.Token);
         }
         finally
         {
@@ -135,50 +138,43 @@ public sealed partial class HarnessRelay(SandboxRegistry registry, IHostApplicat
         bool reattach,
         CancellationTokenSource stop)
     {
-        try
+        RpcException? invalid = null;
+        await Attempt.RunAsync<OperationCanceledException, IOException, InvalidOperationException, RpcException>(async () =>
         {
             if (reattach)
             {
                 await link.ToHarness.Writer.WriteAsync(new HarnessFrame { SnapshotRequest = new SnapshotRequest() }, stop.Token);
             }
 
-            while (await requests.MoveNext(stop.Token))
+            while (invalid is null && await requests.MoveNext(stop.Token))
             {
                 var frame = requests.Current.Frame;
-                if (frame is null || !FrameDirections.IsForHarness(frame.BodyCase))
+                if (frame is not null && FrameDirections.IsForHarness(frame.BodyCase))
                 {
-                    await stop.CancelAsync();
-                    return new RpcException(new Status(
-                        StatusCode.InvalidArgument,
-                        $"{frame?.BodyCase.ToString() ?? "An empty request"} isn't a frame for the harness."));
+                    await link.ToHarness.Writer.WriteAsync(frame, stop.Token);
+                    continue;
                 }
 
-                await link.ToHarness.Writer.WriteAsync(frame, stop.Token);
+                invalid = new RpcException(new Status(
+                    StatusCode.InvalidArgument,
+                    $"{frame?.BodyCase.ToString() ?? "An empty request"} isn't a frame for the harness."));
+                await stop.CancelAsync();
             }
-        }
-        catch (Exception exception) when (exception is OperationCanceledException or IOException or InvalidOperationException or RpcException)
-        {
-        }
-
-        return null;
+        });
+        return invalid;
     }
 
     private static async Task WriteToApiAsync(
         RelayLink link,
         IServerStreamWriter<ConnectResponse> responses,
-        CancellationToken stop)
-    {
-        try
+        CancellationToken stop) =>
+        await Attempt.RunAsync<OperationCanceledException, IOException, InvalidOperationException, RpcException>(async () =>
         {
             await foreach (var frame in link.ToApi.Reader.ReadAllAsync(stop))
             {
                 await responses.WriteAsync(new ConnectResponse { Frame = frame }, stop);
             }
-        }
-        catch (Exception exception) when (exception is OperationCanceledException or IOException or InvalidOperationException or RpcException)
-        {
-        }
-    }
+        });
 
     private static SandboxPhase? PhaseOf(ClusterPhase phase) => phase switch
     {

@@ -4,6 +4,7 @@ using System.Globalization;
 using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Processes;
 using KubernetesLearning.Harness.Transport;
+using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.Harness.Cluster;
@@ -39,26 +40,24 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
             return;
         }
 
+        await Attempt.UnlessCancelledAsync(() => PollAsync(cancellationToken), cancellationToken);
+    }
+
+    private async Task PollAsync(CancellationToken cancellationToken)
+    {
         var started = time.GetTimestamp();
         IReadOnlyCollection<string>? ready = null;
-        try
+        while (time.GetElapsedTime(started) < BootTimeout)
         {
-            while (time.GetElapsedTime(started) < BootTimeout)
+            ready = await ReadyNodesAsync(cancellationToken) ?? ready;
+            if (ready is not null && nodes.All(ready.Contains))
             {
-                ready = await ReadyNodesAsync(cancellationToken) ?? ready;
-                if (ready is not null && nodes.All(ready.Contains))
-                {
-                    RememberReady();
-                    Finish(ClusterPhase.Ready, $"{string.Join(", ", nodes)} are Ready.");
-                    return;
-                }
-
-                await Task.Delay(pollInterval, time, cancellationToken);
+                RememberReady();
+                Finish(ClusterPhase.Ready, $"{string.Join(", ", nodes)} are Ready.");
+                return;
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            return;
+
+            await Task.Delay(pollInterval, time, cancellationToken);
         }
 
         var limit = string.Create(CultureInfo.InvariantCulture, $"{BootTimeout.TotalMinutes:0} minutes");
@@ -70,17 +69,10 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
     public async Task ReportAsync(HarnessConnection connection)
     {
         ArgumentNullException.ThrowIfNull(connection);
-        ClusterStatus status;
-        try
+        if (await Attempt.UnlessCancelledAsync(() => finished.Task.WaitAsync(connection.Closed), connection.Closed))
         {
-            status = await finished.Task.WaitAsync(connection.Closed);
+            await connection.SendAsync(new HarnessFrame { ClusterStatus = await finished.Task });
         }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        await connection.SendAsync(new HarnessFrame { ClusterStatus = status });
     }
 
     private void Finish(ClusterPhase phase, string message)
@@ -91,13 +83,9 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
 
     private void RememberReady()
     {
-        try
+        if (Attempt.Run<IOException, UnauthorizedAccessException>(() => File.WriteAllText(readyFile, string.Empty)) is { } failure)
         {
-            File.WriteAllText(readyFile, string.Empty);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            Log.Warn($"couldn't write {readyFile}: {exception.Message}");
+            Log.Warn($"couldn't write {readyFile}: {failure.Message}");
         }
     }
 
@@ -112,34 +100,35 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
         using var process = new Process { StartInfo = info };
         using var limit = new CancellationTokenSource(pollTimeout, time);
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
-        try
+        var output = string.Empty;
+        var errors = string.Empty;
+        var failure = await Attempt.RunAsync<OperationCanceledException, Win32Exception, IOException>(async () =>
         {
             process.Start();
             process.StandardInput.Close();
-            var output = process.StandardOutput.ReadToEndAsync(stopping.Token);
-            var errors = process.StandardError.ReadToEndAsync(stopping.Token);
-            await Task.WhenAll(output, errors, process.WaitForExitAsync(stopping.Token));
-            if (process.ExitCode == 0)
-            {
-                return ParseReady(await output);
-            }
-
-            var error = (await errors).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            LogProblem(error.LastOrDefault() ?? $"kubectl exited with {process.ExitCode}");
-            return null;
-        }
-        catch (OperationCanceledException)
+            var reading = Task.WhenAll(
+                process.StandardOutput.ReadToEndAsync(stopping.Token),
+                process.StandardError.ReadToEndAsync(stopping.Token));
+            await Task.WhenAll(reading, process.WaitForExitAsync(stopping.Token));
+            (output, errors) = ((await reading)[0], (await reading)[1]);
+        });
+        if (failure is OperationCanceledException)
         {
             ChildProcess.Kill(process);
             cancellationToken.ThrowIfCancellationRequested();
             LogProblem($"kubectl didn't finish within {pollTimeout.TotalSeconds:0} s");
             return null;
         }
-        catch (Exception exception) when (exception is Win32Exception or IOException)
+
+        if (failure is null && process.ExitCode == 0)
         {
-            LogProblem(exception.Message);
-            return null;
+            return ParseReady(output);
         }
+
+        LogProblem(failure?.Message
+            ?? errors.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault()
+            ?? $"kubectl exited with {process.ExitCode}");
+        return null;
     }
 
     private void LogProblem(string problem)

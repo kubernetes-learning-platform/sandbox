@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using KubernetesLearning.Harness.Diagnostics;
+using KubernetesLearning.Shared;
 
 namespace KubernetesLearning.Harness.Processes;
 
@@ -48,17 +49,14 @@ public static class ChildProcess
     public static void Kill(Process process)
     {
         ArgumentNullException.ThrowIfNull(process);
-        try
+        var failure = Attempt.Run<InvalidOperationException, Win32Exception, AggregateException>(() =>
         {
             process.Kill(entireProcessTree: true);
             process.WaitForExit(killLimit);
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or Win32Exception or AggregateException)
+        });
+        if (failure is AggregateException)
         {
-            if (exception is AggregateException)
-            {
-                Log.Warn($"couldn't kill every process of {process.Id}: {exception.Message}");
-            }
+            Log.Warn($"couldn't kill every process of {process.Id}: {failure.Message}");
         }
     }
 

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Threading.Channels;
 using Google.Protobuf;
 using Grpc.Core;
+using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.SandboxClient.Real;
@@ -95,26 +96,19 @@ public sealed class SandboxSession : ISandboxSession
 
         try
         {
-            try
-            {
-                await writer.WriteAsync(new HarnessFrame { Exec = request }, cancellationToken).ConfigureAwait(false);
-            }
-            catch (ChannelClosedException)
+            if (await Attempt.RunAsync<ChannelClosedException>(
+                () => writer.WriteAsync(new HarnessFrame { Exec = request }, cancellationToken).AsTask()).ConfigureAwait(false) is not null)
             {
                 return Failed(request.RequestId, Fail(ErrorCode.Unavailable, "The link to the sandbox dropped before the command was sent.", retryable: true));
             }
 
-            try
-            {
-                return await exec.Result.WaitAsync(ReplyLimit, time, cancellationToken).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                return Failed(request.RequestId, Fail(
+            var answered = exec.Result.WaitAsync(ReplyLimit, time, cancellationToken);
+            return await Attempt.RunAsync<TimeoutException>(() => answered).ConfigureAwait(false) is null
+                ? await answered.ConfigureAwait(false)
+                : Failed(request.RequestId, Fail(
                     ErrorCode.Unavailable,
                     string.Create(CultureInfo.InvariantCulture, $"The sandbox didn't answer within {ReplyLimit.TotalSeconds:0} s. The command may have run."),
                     retryable: true));
-            }
         }
         finally
         {
@@ -138,13 +132,8 @@ public sealed class SandboxSession : ISandboxSession
             snapshotPending = true;
         }
 
-        try
-        {
-            await writer.WriteAsync(new HarnessFrame { SnapshotRequest = new SnapshotRequest() }, cancellationToken).ConfigureAwait(false);
-        }
-        catch (ChannelClosedException)
-        {
-        }
+        await Attempt.RunAsync<ChannelClosedException>(
+            () => writer.WriteAsync(new HarnessFrame { SnapshotRequest = new SnapshotRequest() }, cancellationToken).AsTask()).ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
@@ -173,25 +162,7 @@ public sealed class SandboxSession : ISandboxSession
     {
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                var uptime = await ConnectAndServeAsync(cancellationToken).ConfigureAwait(false);
-                firstAttempt.TrySetResult();
-                if (Volatile.Read(ref gone) is not null)
-                {
-                    return;
-                }
-
-                if (uptime >= stableAfter)
-                {
-                    backoff.Reset();
-                }
-
-                await Task.Delay(backoff.Next(), time, cancellationToken).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
+            await Attempt.UnlessCancelledAsync(() => KeepConnectedAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -199,20 +170,39 @@ public sealed class SandboxSession : ISandboxSession
         }
     }
 
+    private async Task KeepConnectedAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            var uptime = await ConnectAndServeAsync(cancellationToken).ConfigureAwait(false);
+            firstAttempt.TrySetResult();
+            if (Volatile.Read(ref gone) is not null)
+            {
+                return;
+            }
+
+            if (uptime >= stableAfter)
+            {
+                backoff.Reset();
+            }
+
+            await Task.Delay(backoff.Next(), time, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private async Task<TimeSpan> ConnectAndServeAsync(CancellationToken cancellationToken)
     {
         using var connection = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var call = client.Connect(SandboxId, connection.Token);
-        try
+        var refused = await Attempt.RunAsync<RpcException, TimeoutException>(
+            () => call.ResponseHeadersAsync.WaitAsync(ConnectLimit, time, cancellationToken)).ConfigureAwait(false);
+        if (refused is RpcException answer)
         {
-            await call.ResponseHeadersAsync.WaitAsync(ConnectLimit, time, cancellationToken).ConfigureAwait(false);
-        }
-        catch (RpcException exception)
-        {
-            Down(exception, cancellationToken);
+            Down(answer, cancellationToken);
             return TimeSpan.Zero;
         }
-        catch (TimeoutException)
+
+        if (refused is not null)
         {
             Down(string.Create(CultureInfo.InvariantCulture, $"envmgr at {client.Host} didn't answer within {ConnectLimit.TotalSeconds:0} s."), cancellationToken);
             return TimeSpan.Zero;
@@ -261,23 +251,17 @@ public sealed class SandboxSession : ISandboxSession
     private static async Task SendLoopAsync(
         IClientStreamWriter<ConnectRequest> requests,
         ChannelReader<HarnessFrame> queue,
-        CancellationToken cancellationToken)
-    {
-        try
+        CancellationToken cancellationToken) =>
+        await Attempt.RunAsync<OperationCanceledException, RpcException, InvalidOperationException, IOException>(async () =>
         {
             await foreach (var frame in queue.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
                 await requests.WriteAsync(new ConnectRequest { Frame = frame }, cancellationToken).ConfigureAwait(false);
             }
-        }
-        catch (Exception exception) when (exception is OperationCanceledException or RpcException or InvalidOperationException or IOException)
-        {
-        }
-    }
+        }).ConfigureAwait(false);
 
-    private async Task<RpcException?> ReceiveLoopAsync(IAsyncStreamReader<ConnectResponse> responses, CancellationToken cancellationToken)
-    {
-        try
+    private async Task<RpcException?> ReceiveLoopAsync(IAsyncStreamReader<ConnectResponse> responses, CancellationToken cancellationToken) =>
+        await Attempt.RunAsync<RpcException, OperationCanceledException, IOException, InvalidOperationException>(async () =>
         {
             while (await responses.MoveNext(cancellationToken).ConfigureAwait(false))
             {
@@ -286,18 +270,7 @@ public sealed class SandboxSession : ISandboxSession
                     Dispatch(frame);
                 }
             }
-
-            return null;
-        }
-        catch (RpcException exception)
-        {
-            return exception;
-        }
-        catch (Exception exception) when (exception is OperationCanceledException or IOException or InvalidOperationException)
-        {
-            return null;
-        }
-    }
+        }).ConfigureAwait(false) as RpcException;
 
     private void Dispatch(HarnessFrame frame)
     {
