@@ -1,6 +1,5 @@
 using Grpc.Core;
 using KubernetesLearning.EnvManager.Lifecycle;
-using KubernetesLearning.EnvManager.Providers;
 using KubernetesLearning.EnvManager.Relay;
 using KubernetesLearning.V1;
 using EnvironmentManagerServiceBase = KubernetesLearning.V1.EnvironmentManagerService.EnvironmentManagerServiceBase;
@@ -17,19 +16,8 @@ public sealed class EnvironmentManagerService(
     public override async Task<CreateSandboxResponse> CreateSandbox(CreateSandboxRequest request, ServerCallContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        try
-        {
-            var entry = await registry.CreateAsync(context.CancellationToken);
-            return new CreateSandboxResponse { Sandbox = entry.Describe(registry.Host) };
-        }
-        catch (SandboxLimitException exception)
-        {
-            throw new RpcException(new Status(StatusCode.ResourceExhausted, exception.Message));
-        }
-        catch (ProviderException exception)
-        {
-            throw new RpcException(new Status(StatusCode.Internal, exception.Message));
-        }
+        var entry = await registry.CreateAsync(context.CancellationToken);
+        return new CreateSandboxResponse { Sandbox = entry.Describe(registry.Host) };
     }
 
     public override async Task<DestroySandboxResponse> DestroySandbox(DestroySandboxRequest request, ServerCallContext context)
@@ -37,19 +25,9 @@ public sealed class EnvironmentManagerService(
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(context);
         var sandboxId = ValidId(request.SandboxId);
-        try
-        {
-            if (!await registry.DestroyAsync(sandboxId, context.CancellationToken))
-            {
-                throw NotFound(sandboxId);
-            }
-        }
-        catch (ProviderException exception)
-        {
-            throw new RpcException(new Status(StatusCode.Internal, exception.Message));
-        }
-
-        return new DestroySandboxResponse();
+        return await registry.DestroyAsync(sandboxId, context.CancellationToken)
+            ? new DestroySandboxResponse()
+            : throw NotFound(sandboxId);
     }
 
     public override Task<GetSandboxResponse> GetSandbox(GetSandboxRequest request, ServerCallContext context)
@@ -77,16 +55,9 @@ public sealed class EnvironmentManagerService(
         var entry = Existing(request.SandboxId);
         using var watch = entry.Watch();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, lifetime.ApplicationStopping);
-        try
+        await foreach (var status in watch.Statuses.ReadAllAsync(stop.Token))
         {
-            await foreach (var status in watch.Statuses.ReadAllAsync(stop.Token))
-            {
-                await responseStream.WriteAsync(new WatchSandboxResponse { Status = status }, stop.Token);
-            }
-        }
-        catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
-        {
-            throw new RpcException(new Status(StatusCode.Unavailable, "envmgr is shutting down."));
+            await responseStream.WriteAsync(new WatchSandboxResponse { Status = status }, stop.Token);
         }
     }
 
