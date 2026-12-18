@@ -26,7 +26,7 @@ builder.WebHost.ConfigureKestrel(kestrel =>
     kestrel.Listen(settings.HarnessListen, listen => listen.Protocols = HttpProtocols.Http1);
 });
 builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
-builder.Services.AddGrpc();
+builder.Services.AddGrpc(grpc => grpc.Interceptors.Add<ErrorInterceptor>());
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<StateStore>();
