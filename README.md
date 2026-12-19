@@ -4,7 +4,12 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), its boot stages and its terminal (sandbox#28), the harness has its connection and exec on the workstation (sandbox#8) and on nodes, and reports when the cluster is up (sandbox#14), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), `images/` has the node image (sandbox#12) and the workstation image (sandbox#13), and the Sysbox provider makes real sandboxes from them (sandbox#15), which outlive a restart of `envmgr` (sandbox#16). There are no tests yet.
+**Owner:** Filip · **Status:** in progress. There are no tests yet. Built so far:
+
+- **`SandboxClient`:** the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), its boot stages and its terminal (sandbox#28), and the real `SandboxSession`, which `sbx` uses (sandbox#10).
+- **The harness:** its connection, exec on the workstation (sandbox#8) and on nodes, and the report that the cluster is up (sandbox#14).
+- **`envmgr`:** its gRPC service, harness endpoint and relay on the process provider (sandbox#9), and the Sysbox provider, which makes real sandboxes (sandbox#15) that outlive a restart of `envmgr` (sandbox#16).
+- **`images/`:** the node image (sandbox#12) and the workstation image (sandbox#13), which the Sysbox provider uses.
 
 ---
 
@@ -15,24 +20,24 @@ Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-pl
   <img src="assets/sandbox-light.svg" width="100%" alt="On the left, envmgr on the course VM: a gRPC service that api calls, a relay, a reconciler, queue consumers fed by RabbitMQ, and providers that clone sandboxes. On the right, a sandbox: the harness connects to the relay over WebSocket, runs kubectl and ssh against the three Sysbox node machines cp, w1 and w2, and its watchers turn cluster events into topology diffs.">
 </picture>
 
-Each session runs in its own disposable sandbox containing a 3-node Kubernetes cluster. The nodes are small machines: Sysbox system containers running systemd, sshd and k3s, so `ssh w2` and `systemctl` work. Next to them, the workstation holds the learner's shell and the harness: the sandbox VM itself when the host has KVM, or a Sysbox container when it doesn't ([ADR 0004](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0004-node-machines-in-the-sandbox.md)). This repository contains the software that creates the sandbox, communicates with it and deletes it.
+Each session runs in its own disposable sandbox with a 3-node Kubernetes cluster. The nodes are small machines: Sysbox system containers running systemd, sshd and k3s, so `ssh w2` and `systemctl` work. Next to them, the workstation holds the learner's shell and the harness: the sandbox VM itself when the host has KVM, or a Sysbox container when it doesn't ([ADR 0004](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0004-node-machines-in-the-sandbox.md)). This repo holds the software that creates the sandbox, talks to it and deletes it.
 
-- **`envmgr`** runs as a systemd service on the course VM. It manages the sandbox lifecycle: it maintains a pool of ready sandboxes, assigns one when a session starts, deletes it when the session ends, and enforces the host's capacity limit. It also relays all messages between `api` and the sandbox.
-- **`harness`** runs on every sandbox's workstation, as its own user. It executes commands, provides the terminal, reads and writes files, injects faults for scenarios, runs scenario checks, and watches the cluster to report changes.
-- **`SandboxClient`** is the library through which `api` uses a sandbox. It exposes one interface and includes a fake sandbox for development without a real one.
+- **`envmgr`** runs as a systemd service on the course VM. It keeps a pool of ready sandboxes, assigns one when a session starts, deletes it when the session ends, and enforces the host's capacity limit. It also relays every message between `api` and the sandbox.
+- **`harness`** runs on every sandbox's workstation, as its own user. It runs commands, provides the terminal, reads and writes files, injects faults for scenarios, runs their checks, and watches the cluster to report changes.
+- **`SandboxClient`** is the library `api` uses to work with a sandbox. It has one interface, and a fake sandbox for development without a real one.
 
-A sandbox is treated as untrusted, because the learner has shell access to it. It holds no secrets, it can reach only one address (the harness endpoint of `envmgr`), and it can be destroyed without losing the session, because session state is held by `api`.
+We treat a sandbox as untrusted, because the learner has a shell in it. It holds no secrets, it can reach only one address (`envmgr`'s harness endpoint), and it can be destroyed without losing the session, because `api` holds the session's state.
 
 ### Sandbox lifecycle
 
-1. A start request arrives from the work queue. The consumers accept it only when capacity is available.
+1. A start request arrives from the work queue. The consumers take it only when there is room.
 2. The reconciler and the provider supply a sandbox, either from the warm pool or newly created: a set of Sysbox containers on their own Docker network, or a linked clone of the template VM. Each gets a one-time token.
-3. The sandbox boots and the cluster starts. The harness connects to the WebSocket endpoint of `envmgr` and authenticates with the token.
+3. The sandbox boots and the cluster starts. The harness connects to `envmgr`'s WebSocket endpoint and proves itself with the token.
 4. `api` opens a `Connect` stream on the gRPC service. The relay pairs this stream with the harness connection.
-5. Frames flow in both directions: commands and terminal input to the sandbox, output and cluster changes back. The watchers convert Kubernetes and Docker events into a topology snapshot followed by diffs.
-6. When the session ends, a teardown request deletes the sandbox, and the reconciler replenishes the pool.
+5. Frames flow in both directions: commands and terminal input to the sandbox, output and cluster changes back. The watchers turn Kubernetes and Docker events into a topology snapshot followed by diffs.
+6. When the session ends, a teardown request deletes the sandbox, and the reconciler refills the pool.
 
-`api` runs in the stack on the same VM and does not communicate with a sandbox directly. [ADR 0003](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0003-course-vm-hosting.md) describes the hosting, and [ADR 0002](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0002-learner-driven-scenarios-and-scale-target.md) explains the queue.
+`api` runs in the stack on the same VM and never talks to a sandbox directly. [ADR 0003](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0003-course-vm-hosting.md) describes the hosting, and [ADR 0002](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0002-learner-driven-scenarios-and-scale-target.md) explains the queue.
 
 ## Projects
 
@@ -115,7 +120,7 @@ Sandboxes keep running while `envmgr` is down, and nothing is recreated when it'
 - Redeliveries happen, so it records `requestId` with the sandbox and handles repeats idempotently.
 - It publishes `ProvisionResult{requestId, sandboxId, host}`, then acks. `host` is its own gRPC address.
 - After repeated failures, a request dead-letters and `api` marks the session failed.
-- A second sandbox host later is just a second consumer, with no scheduler to write.
+- A second sandbox host later is one more consumer, with no scheduler to write.
 - The harness never touches the broker, and sandboxes can't reach it.
 
 ## Harness
