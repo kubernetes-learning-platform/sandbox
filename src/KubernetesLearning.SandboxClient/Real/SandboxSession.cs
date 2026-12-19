@@ -116,6 +116,13 @@ public sealed class SandboxSession : ISandboxSession
         }
     }
 
+    public Task<TerminalOpenResult> OpenTerminalAsync(uint cols, uint rows, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(new TerminalOpenResult(null, Fail(ErrorCode.Unavailable, "The real sandbox has no terminal yet.")));
+    }
+
     public async Task RequestSnapshotAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);

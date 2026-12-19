@@ -4,7 +4,7 @@
 
 Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-platform/docs), a live Kubernetes lab with an optional AI helper. The [docs repository](https://github.com/kubernetes-learning-platform/docs) describes the overall system.
 
-**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), the harness has its connection and exec on the workstation (sandbox#8) and on nodes, and reports when the cluster is up (sandbox#14), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), `images/` has the node image (sandbox#12) and the workstation image (sandbox#13), and the Sysbox provider makes real sandboxes from them (sandbox#15), which outlive a restart of `envmgr` (sandbox#16). There are no tests yet.
+**Owner:** Filip · **Status:** in progress. `SandboxClient` has the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), its boot stages and its terminal (sandbox#28), the harness has its connection and exec on the workstation (sandbox#8) and on nodes, and reports when the cluster is up (sandbox#14), `envmgr` has its gRPC service, harness endpoint and relay on the process provider (sandbox#9), `SandboxClient` has the real `SandboxSession`, which `sbx` uses (sandbox#10), `images/` has the node image (sandbox#12) and the workstation image (sandbox#13), and the Sysbox provider makes real sandboxes from them (sandbox#15), which outlive a restart of `envmgr` (sandbox#16). There are no tests yet.
 
 ---
 
@@ -298,9 +298,10 @@ The `Connect` stream to `api` breaks when `envmgr` restarts or the stream fails.
 | Member | What it does |
 |---|---|
 | `SandboxId` | The sandbox the session is attached to |
-| `State` | `IAsyncEnumerable<HarnessFrame>`: snapshots, diffs, events and cluster status, in order. A snapshot comes first, after `RequestSnapshotAsync`, and after the link comes back. Frames are kept from the moment the session opens until they are read; one reader; it ends when the session is disposed. |
+| `State` | `IAsyncEnumerable<HarnessFrame>`: cluster status, snapshots, diffs and events, in order. While the cluster boots, only `ClusterStatus` frames arrive, one per phase; diffs and events always follow a snapshot: the first one once the cluster is ready, and a fresh one after `RequestSnapshotAsync` and after the link comes back. Frames are kept from the moment the session opens until they are read; one reader; it ends when the session is disposed. |
 | `Link`, `LinkChanged` | `Live` or `Reconnecting`. The event carries `ReconnectAttempt` and `LastStateAt`, the fields of `SessionStatus` while reconnecting. |
 | `ExecAsync(target, argv, actor)` | Runs a command and returns `ExecResult`: stdout, stderr and the `ExecExit`. A failure the sandbox reports (unknown node, timeout, link down) is the `ExecExit`'s error, not an exception. |
+| `OpenTerminalAsync(cols, rows)` | Opens the learner's shell on the workstation and returns `TerminalOpenResult`: the `ISandboxTerminal`, or the `Error` that stopped it ([The terminal](#the-terminal)) |
 | `RequestSnapshotAsync()` | Asks for a fresh snapshot, which arrives on `State` |
 
 `api` registers it once, and `Sandbox__Mode` picks the implementation:
@@ -333,6 +334,34 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 
 `AddSandboxClient` uses the `TimeProvider` registered in `api`, or the system clock. Tests can skip it and create `new FakeSandboxSession(id, "steady", fakeTimeProvider)` directly.
 
+### The terminal
+
+`ISandboxTerminal` follows the harness's `PtyOpen`, `PtyInput`, `PtyResize`, `PtyOutput` and `PtyClosed`:
+
+| Member | What it does |
+|---|---|
+| `Output` | `IAsyncEnumerable<ByteString>`: what the shell prints, as raw terminal bytes. Kept from the moment the terminal opens until it's read; one reader. It ends when the shell exits or the session is disposed. |
+| `WriteAsync(data)` | Sends keystrokes as the browser sent them. They may arrive in any pieces, even halfway through a character. |
+| `ResizeAsync(cols, rows)` | Changes the window size, 1 to 65535 each |
+| `ExitCode` | The shell's exit code once it has exited. Not set while it runs, or when the session closed the terminal. |
+
+`WriteAsync` and `ResizeAsync` return an `Error`, or null when it worked, so `api` can pass a refusal on: a retryable `UNAVAILABLE` while the link is down, `NOT_FOUND` once the terminal is closed, `INVALID_ARGUMENT` for a bad size. A terminal stays open through a link drop. After the shell exits, such as when the learner types `exit`, `OpenTerminalAsync` opens a new one.
+
+```csharp
+var opened = await sandbox.OpenTerminalAsync(resize.Cols, resize.Rows, cancellationToken);
+if (opened.Terminal is not { } terminal)
+{
+    return opened.Error;
+}
+
+await foreach (var data in terminal.Output.WithCancellation(cancellationToken))
+{
+    var message = new ServerMessage { Actor = Actor.Learner, TerminalOutput = new TerminalOutput { Data = data } };
+}
+```
+
+The real session has no terminal yet: `OpenTerminalAsync` answers `UNAVAILABLE` until sandbox#29.
+
 ### The real session
 
 `SandboxSession` (`Sandbox__Mode=Real`) runs one `Connect` stream to the sandbox's `envmgr`, through `EnvironmentManagerClient`, which also wraps the other RPCs for `sbx`. `SandboxSessionFactory` keeps one gRPC channel per host.
@@ -346,7 +375,16 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 
 ### The fake
 
-`FakeSandboxSession` needs no `envmgr`. Its `steady` script is three nodes (`cp`, `w1`, `w2`), a Deployment `web` with three nginx pods, one per node, through a ReplicaSet, and a Service `web` that selects them. The snapshot is revision 1. Then, every 20 seconds, one pod is replaced, oldest first, in three diffs that each move the revision on by one:
+`FakeSandboxSession` needs no `envmgr`. Every script boots its cluster first, as the harness reports a real one, in 6 seconds instead of about 50:
+
+| Seconds after opening | On `State` |
+|---|---|
+| 0 | `ClusterStatus` `BOOTING` |
+| 2 | `NODES_UP` |
+| 4 | `CONTROL_PLANE_READY` |
+| 6 | `READY`, then the first snapshot |
+
+The `steady` script is three nodes (`cp`, `w1`, `w2`), a Deployment `web` with three nginx pods, one per node, through a ReplicaSet, and a Service `web` that selects them. The first snapshot is revision 1. Then, every 20 seconds, one pod is replaced, oldest first, in three diffs that each move the revision on by one:
 
 | Seconds into the cycle | Diff | Events after it |
 |---|---|---|
@@ -366,7 +404,8 @@ The other scripts start from the same cluster and loop forever too:
 - An event that happens again keeps its ID, and its count rises, as Kubernetes counts repeated events.
 - UIDs are version 8 UUIDs derived from the sandbox ID and the object's name, so one sandbox ID always gives the same UIDs. Edge IDs are `<type>:<from_id>:<to_id>`, with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses` as the type; the harness's topology uses the same names.
 - Exec returns `fake: ran <argv> on the workstation` (or `on w2`) and exit code 0. An unknown node is `NOT_FOUND`, an empty command or a missing actor `INVALID_ARGUMENT`.
-- `DropLink()` and `RestoreLink()` act out a link drop: `Reconnecting`, no frames, and exec fails with a retryable `UNAVAILABLE`; then `Live` and a fresh snapshot. The script keeps running meanwhile, so that snapshot has a later revision. `RequestSnapshotAsync` does nothing while the link is down, since a snapshot follows when it comes back.
+- **The terminal** is a small line editor with a prompt: it echoes what's typed and handles Enter, Backspace, Ctrl+C, Ctrl+D, Ctrl+L and Ctrl+U, and ignores arrow keys and Tab. It answers `kubectl get pods`, `nodes`, `deployments`, `replicasets` and `services` (and their short names) from the script's cluster at that moment, so it matches the canvas, plus `whoami`, `hostname`, `stty size` (the size from the last resize), `clear`, `help` and `exit`. Anything else answers that it's a fake and nothing ran. Each `OpenTerminalAsync` opens a separate terminal.
+- `DropLink()` and `RestoreLink()` act out a link drop: `Reconnecting`, no frames, and exec and the terminal fail with a retryable `UNAVAILABLE`; then `Live`, the current `ClusterStatus` and, once the cluster has booted, a fresh snapshot. The script keeps running meanwhile, so that snapshot has a later revision. `RequestSnapshotAsync` does nothing while the link is down or the cluster boots, since a snapshot follows either way.
 
 ## Layout
 
@@ -375,7 +414,7 @@ sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/{Process,Sysbox}/, Diagnostics/; later Queue/, Providers/Qemu/
 │   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Cluster/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
-│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Real/
+│   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Fakes/Terminals/, Real/
 │   ├── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/
 │   └── Shared/                            # Attempt.cs, compiled into the harness, envmgr and SandboxClient
 ├── tests/                                 # from Milestone 2 or 3
