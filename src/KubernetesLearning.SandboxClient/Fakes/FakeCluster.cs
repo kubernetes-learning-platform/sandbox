@@ -9,12 +9,18 @@ internal sealed class FakeCluster
     private readonly OrderedDictionary<string, Edge> edges = new(StringComparer.Ordinal);
     private readonly OrderedDictionary<string, Entity> upsertedEntities = new(StringComparer.Ordinal);
     private readonly OrderedDictionary<string, Edge> upsertedEdges = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> createdAt = new(StringComparer.Ordinal);
     private readonly List<string> removedEntityIds = [];
     private readonly List<string> removedEdgeIds = [];
 
     public ulong Revision { get; private set; }
 
     public Entity Get(string id) => entities[id].Clone();
+
+    public IReadOnlyList<Entity> OfKind(string kind) =>
+        [.. entities.Values.Where(entity => entity.Kind == kind).OrderBy(entity => entity.Name, StringComparer.Ordinal)];
+
+    public DateTimeOffset CreatedAt(string id) => createdAt[id];
 
     public void Upsert(Entity entity)
     {
@@ -39,6 +45,7 @@ internal sealed class FakeCluster
         }
 
         upsertedEntities.Remove(id);
+        createdAt.Remove(id);
         removedEntityIds.Add(id);
         var touching = edges.Values.Where(edge => edge.FromId == id || edge.ToId == id).Select(edge => edge.Id).ToList();
         foreach (var edgeId in touching)
@@ -83,6 +90,11 @@ internal sealed class FakeCluster
             UpsertedEdges = { upsertedEdges.Values.Select(edge => edge.Clone()) },
             RemovedEdgeIds = { removedEdgeIds },
         };
+        foreach (var id in upsertedEntities.Keys)
+        {
+            createdAt.TryAdd(id, at);
+        }
+
         upsertedEntities.Clear();
         upsertedEdges.Clear();
         removedEntityIds.Clear();

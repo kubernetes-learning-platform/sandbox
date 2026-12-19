@@ -1,6 +1,7 @@
 using System.Threading.Channels;
 using Google.Protobuf;
 using KubernetesLearning.SandboxClient.Fakes.Scripts;
+using KubernetesLearning.SandboxClient.Fakes.Terminals;
 using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 using Duration = Google.Protobuf.WellKnownTypes.Duration;
@@ -18,7 +19,9 @@ public sealed class FakeSandboxSession : ISandboxSession
     private readonly FakeCluster cluster = new();
     private readonly IFakeScript script;
     private readonly TimeProvider time;
+    private readonly CancellationToken closing;
     private readonly Task run;
+    private ClusterStatus status = new();
     private SandboxLink link = SandboxLink.Live;
     private bool snapshotPending;
     private DateTimeOffset? lastStateAt;
@@ -32,12 +35,8 @@ public sealed class FakeSandboxSession : ISandboxSession
         this.time = time ?? TimeProvider.System;
         this.script = FakeScripts.Create(script, sandboxId)
             ?? throw new ArgumentException($"There is no fake script named '{script}'. The scripts are {string.Join(", ", Scripts)}.", nameof(script));
-
-        var now = this.time.GetUtcNow();
-        this.script.Seed(cluster);
-        cluster.Commit(now);
-        Push(new HarnessFrame { Snapshot = cluster.Snapshot(now) }, now);
-        run = RunAsync(stopping.Token);
+        closing = stopping.Token;
+        run = RunAsync(closing);
     }
 
     public static IReadOnlyList<string> Scripts => FakeScripts.Names;
@@ -80,14 +79,25 @@ public sealed class FakeSandboxSession : ISandboxSession
         return Task.FromResult(new ExecResult(output, ByteString.Empty, exit));
     }
 
+    public Task<TerminalOpenResult> OpenTerminalAsync(uint cols, uint rows, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult((LinkProblem() ?? FakeTerminal.CheckSize(cols, rows)) is { } problem
+            ? new TerminalOpenResult(null, problem)
+            : new TerminalOpenResult(new FakeTerminal(new FakeShell(Kubectl), LinkProblem, cols, rows, closing), null));
+    }
+
     public Task RequestSnapshotAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         lock (gate)
         {
-            var now = time.GetUtcNow();
-            Push(new HarnessFrame { Snapshot = cluster.Snapshot(now) }, now);
+            if (Booted)
+            {
+                PushSnapshot(time.GetUtcNow());
+            }
         }
 
         return Task.CompletedTask;
@@ -130,10 +140,11 @@ public sealed class FakeSandboxSession : ISandboxSession
         LinkChanged?.Invoke(this, changed);
         lock (gate)
         {
-            if (snapshotPending)
+            var now = time.GetUtcNow();
+            PushStatus(now);
+            if (Booted && snapshotPending)
             {
-                var now = time.GetUtcNow();
-                Push(new HarnessFrame { Snapshot = cluster.Snapshot(now) }, now);
+                PushSnapshot(now);
             }
         }
     }
@@ -159,9 +170,9 @@ public sealed class FakeSandboxSession : ISandboxSession
 
     private (string Place, Error? Error) Check(Target target, IReadOnlyList<string> argv, Actor actor)
     {
-        if (Link != SandboxLink.Live)
+        if (LinkProblem() is { } problem)
         {
-            return ("", Fail(ErrorCode.Unavailable, "The link to the sandbox is reconnecting.", retryable: true));
+            return ("", problem);
         }
 
         if (argv.Count == 0 || string.IsNullOrEmpty(argv[0]))
@@ -184,14 +195,54 @@ public sealed class FakeSandboxSession : ISandboxSession
         };
     }
 
+    private bool Booted => cluster.Revision > 0;
+
+    private Error? LinkProblem() => Link == SandboxLink.Live
+        ? null
+        : Fail(ErrorCode.Unavailable, "The link to the sandbox is reconnecting.", retryable: true);
+
+    private string? Kubectl(IReadOnlyList<string> args)
+    {
+        lock (gate)
+        {
+            return Booted
+                ? FakeKubectl.Run(cluster, args, time.GetUtcNow())
+                : $"The connection to the server {script.Nodes[0]}:6443 was refused - did you specify the right host or port?\n";
+        }
+    }
+
     private static Error Fail(ErrorCode code, string message, bool retryable = false) =>
         new() { Code = code, Message = message, Retryable = retryable };
 
-    private async Task RunAsync(CancellationToken cancellationToken)
+    private async Task RunAsync(CancellationToken cancellationToken) =>
+        await Attempt.UnlessCancelledAsync(
+            async () =>
+            {
+                await BootAsync(cancellationToken).ConfigureAwait(false);
+                if (script.Steps.Count > 0)
+                {
+                    await PlayAsync(cancellationToken).ConfigureAwait(false);
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+
+    private async Task BootAsync(CancellationToken cancellationToken)
     {
-        if (script.Steps.Count > 0)
+        foreach (var stage in FakeBoot.Stages(script.Nodes))
         {
-            await Attempt.UnlessCancelledAsync(() => PlayAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+            await Task.Delay(stage.Delay, time, cancellationToken).ConfigureAwait(false);
+            lock (gate)
+            {
+                var now = time.GetUtcNow();
+                status = new ClusterStatus { Phase = stage.Phase, Message = stage.Message };
+                PushStatus(now);
+                if (stage.Phase == ClusterPhase.Ready)
+                {
+                    script.Seed(cluster);
+                    cluster.Commit(now);
+                    PushSnapshot(now);
+                }
+            }
         }
     }
 
@@ -220,6 +271,10 @@ public sealed class FakeSandboxSession : ISandboxSession
         }
     }
 
+    private void PushStatus(DateTimeOffset at) => Push(new HarnessFrame { ClusterStatus = status.Clone() }, at);
+
+    private void PushSnapshot(DateTimeOffset at) => Push(new HarnessFrame { Snapshot = cluster.Snapshot(at) }, at);
+
     private void Push(HarnessFrame frame, DateTimeOffset at)
     {
         if (link != SandboxLink.Live)
@@ -227,7 +282,7 @@ public sealed class FakeSandboxSession : ISandboxSession
             return;
         }
 
-        if (snapshotPending)
+        if (snapshotPending && frame.BodyCase != HarnessFrame.BodyOneofCase.ClusterStatus)
         {
             if (frame.BodyCase != HarnessFrame.BodyOneofCase.Snapshot)
             {
