@@ -498,7 +498,7 @@ Every `feat` or `fix` merge to `main` publishes a release, versioned from the PR
 - the node image, `ghcr.io/kubernetes-learning-platform/sandbox-node:vX.Y.Z`, for linux/amd64 and linux/arm64 (see [The node image](#the-node-image))
 - the workstation image, `ghcr.io/kubernetes-learning-platform/sandbox-workstation:vX.Y.Z`, for the same two (see [The workstation image](#the-workstation-image)); later also the scenario images (`demo-web`, `traffic-probe`)
 
-After a release, `release.yml` sends a `sandbox-release` dispatch with the version to the private `infra` repo, with the update bot App's token, and `infra`'s `deploy-sandbox.yml` installs that release's `envmgr`, `sbx` and harness on the staging sandbox host, `oracle`, for its architecture (infra#3).
+After a release, `release.yml` sends a `sandbox-release` dispatch with the version to the private `infra` repo, with the update bot App's token, and `infra`'s `deploy-sandbox.yml` installs that release's `envmgr`, `sbx` and harness on the staging sandbox host, `oracle`, for its architecture (infra#3). It sends `api` a `sandbox-published` dispatch the same way, and the update bot there moves `api` to the new `SandboxClient`, or opens a PR if `api` doesn't build with it.
 
 The qcow2 sandbox template (x64), with the matching harness baked in, is built by Packer through `platform`'s `sandbox-template.yml`. It needs KVM, so it runs on the self-hosted runner on the course VM. This repo is public and can't use that runner, so the private deploy repo starts the build. The template stays on the VM, where the provider picks it up.
 
