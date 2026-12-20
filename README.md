@@ -440,8 +440,8 @@ sandbox/
 ├── nuget.config                           # nuget.org, plus GitHub Packages for KubernetesLearning.*
 ├── Directory.Packages.props               # package versions, including KubernetesLearning.Contracts
 ├── Directory.Build.props                  # copy from platform/lint, like .editorconfig; .lint-sync records the commit
-└── .github/workflows/                     # ci.yml (platform's dotnet-ci and the harness AOT publish), contracts-bump.yml and
-                                           # lint-sync.yml (the update bot), release.yml (platform's sandbox-release)
+└── .github/workflows/                     # ci.yml (platform's dotnet-ci action and the harness AOT publish), pr.yml (the PR
+                                           # checks), contracts-bump.yml and lint-sync.yml (the update bot), release.yml
 ```
 
 Inside every project, interfaces go in `Abstractions/`, data types (records, enums, event args, results) in `Models/`, exceptions in `Exceptions/` and extension-method classes in `Extensions/`, all at the project's root. Everything else lives in a feature folder, such as `Transport/`, `Handlers/` or `Fakes/`. One type per file, named after the type. A type's namespace is the project plus its feature (`KubernetesLearning.Harness.Transport`); the four kind folders never appear in a namespace, so moving a type into one changes no `using`.

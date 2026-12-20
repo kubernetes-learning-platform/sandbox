@@ -1,4 +1,4 @@
-name: release
+name: Release
 
 # Publishes a release, images included, for a feat or fix merge to main, then has infra deploy it and api move to its SandboxClient.
 on:
@@ -13,13 +13,14 @@ concurrency:
 
 jobs:
   release:
+    name: Release
     permissions:
       contents: write
       packages: write
     uses: kubernetes-learning-platform/platform/.github/workflows/sandbox-release.yml@main
 
   notify:
-    name: Tell ${{ matrix.repo }}
+    name: ${{ matrix.title }}
     needs: release
     if: needs.release.outputs.version != ''
     strategy:
@@ -28,8 +29,10 @@ jobs:
         include:
           - repo: infra
             event: sandbox-release
+            title: Start deploy
           - repo: api
             event: sandbox-published
+            title: Start SandboxClient bump
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
