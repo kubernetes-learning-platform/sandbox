@@ -34,10 +34,12 @@ var readyFile = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ClusterBootstrap.ReadyFileName);
 var bootstrap = new ClusterBootstrap(settings.Nodes, readyFile, TimeProvider.System);
 var state = new StatePublisher(bootstrap, TimeProvider.System);
+using var terminals = new PtyHandler(TimeProvider.System);
 var host = new HarnessHost(
     new WebSocketTransport(settings, TimeProvider.System),
-    new FrameRouter(new ExecHandler(settings.Nodes, TimeProvider.System), state),
+    new FrameRouter(new ExecHandler(settings.Nodes, TimeProvider.System), terminals, state),
     bootstrap,
+    terminals,
     state);
 await host.RunAsync(stopping.Token);
 Log.Info("harness stopped");

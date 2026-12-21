@@ -46,7 +46,7 @@ We treat a sandbox as untrusted, because the learner has a shell in it. It holds
 | `KubernetesLearning.EnvManager` | Daemon under systemd on the course VM. Sandbox lifecycle through Docker with Sysbox, or libvirt, with the warm pool, the capacity cap, the lifetime limit and re-adoption after a restart in one reconcile loop. Consumes start and teardown requests. Harness relay. | Binary → GitHub Releases |
 | `KubernetesLearning.Harness` | Native AOT program inside every sandbox. Exec, PTY, files, faults, scenario checks, Kubernetes and Docker watchers, topology, traffic probe | Binary → GitHub Releases, baked into the sandbox template |
 | `KubernetesLearning.SandboxClient` | The .NET client `api` uses: `ISandboxSession`, plus `FakeSandboxSession`, a scripted cluster for `api` tests and `web` development | NuGet → GitHub Packages |
-| `KubernetesLearning.Sbx` | Dev CLI: `sbx create \| list \| watch \| topology \| exec \| destroy` | Not shipped |
+| `KubernetesLearning.Sbx` | Dev CLI: `sbx create \| list \| watch \| topology \| shell \| exec \| destroy` | Not shipped |
 
 ## envmgr's gRPC service
 
@@ -125,7 +125,7 @@ Sandboxes keep running while `envmgr` is down, and nothing is recreated when it'
 
 ## Harness
 
-One connection, one frame router. Built so far: the connection, `Exec` (sandbox#8, sandbox#14), the cluster's readiness (sandbox#14), and the Kubernetes watchers with the topology (sandbox#30). The rest of this list is planned.
+One connection, one frame router. Built so far: the connection, `Exec` (sandbox#8, sandbox#14), the terminal (sandbox#29), the cluster's readiness (sandbox#14), and the Kubernetes watchers with the topology (sandbox#30). The rest of this list is planned.
 
 - **Connection:** reads `Harness__Url`, `Harness__SandboxId` and `Harness__Token` (from `/etc/kubernetes-learning/harness.env`, readable only by the `harness` user, or from env vars in the process provider), dials `envmgr`'s WebSocket endpoint and sends `Hello{sandboxId, token, version}`. One `HarnessFrame` per binary message.
 - **Handlers:** `Exec`, `Pty`, `File`, `Fault`, `Check`. `Exec` runs a command on the workstation, or on a node through `ssh <node>`. `Check` runs a scenario's `resource`, `http` and `command` checks inside the sandbox.
@@ -152,7 +152,7 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 - Connecting, including `Hello`, gives up after 10 s and counts as a failed attempt.
 - Keepalive: a ping after 20 s without anything from `envmgr`, and the connection is dropped if no pong comes back within 20 s.
 - After any drop, the harness redials with exponential backoff from 1 s, doubling to at most 30 s, with full jitter. The backoff resets only after a connection has stayed up for 30 s, so an `envmgr` that refuses the token is never hammered.
-- Only the send loop writes to the socket while the connection runs; a close frame is written after it has stopped. Handlers send through the connection their request came in on, over a queue of 256 frames; when it's full, they wait. Frames the harness doesn't handle yet are logged and ignored.
+- Only the send loop writes to the socket while the connection runs; a close frame is written after it has stopped. Handlers send through the connection their request came in on, over a queue of 256 frames; when it's full, they wait. Only the terminal carries on with the next connection. Frames the harness doesn't handle yet are logged and ignored.
 
 ### Exec
 
@@ -166,6 +166,18 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 - If the process has exited but a background child still holds its output open, `ExecExit` follows after 2 s.
 - `ExecExit.error`: a missing target, an empty `argv`, an argument with a NUL character, a timeout out of range, or a program that can't be found or started is `INVALID_ARGUMENT`; a timeout is `UNAVAILABLE` and retryable, and so is a node that can't be reached or is lost while the command runs; a node that isn't in `Harness__Nodes` is `NOT_FOUND`; a failure inside the harness is `INTERNAL`, after the process tree is killed.
 - When the connection drops, every command started on it is killed and nothing more is sent for it. A request that arrives just as its connection closes isn't started.
+
+### The learner's shell
+
+`PtyOpen` starts the learner's login shell on a pseudo-terminal, as `learner`, on the workstation.
+
+- **The command** is always `sudo -n -u learner -i`. One sudoers rule in the workstation image lets `harness` run only that, and nothing as root. The `-i` makes it a login, so the [learner's limits](#the-workstation-image) hold. The shell gets `TERM` and `LANG` and nothing else from the harness.
+- **How it starts:** `posix_openpt` for the pair, then `posix_spawn` with a new session, where the shell's side of the pair is opened first and so becomes the controlling terminal. .NET can't do either, so they're P/Invoke in `Native/`, for Linux only. On a Mac the terminal says so and closes.
+- **One terminal per sandbox.** A new `PtyOpen` hangs up the one before it, so an `api` that restarted doesn't leave shells behind.
+- **It outlives the connection.** While `envmgr` is away the shell keeps running and its output waits; the next connection carries on with it.
+- **Output** goes out in `PtyOutput` frames of up to 16 KiB, at most about 3 MB a second, so `yes` can't fill the link. Input and new window sizes are applied as they arrive, also while output is waiting.
+- **The end:** `PtyClosed` comes after the last output, with the shell's exit code, or 128 plus the signal that ended it. A shell that was hung up reports 129, and so does input for a terminal the harness doesn't have, such as one from before it restarted. If the shell can't start, the reason is printed in the terminal and it closes with 127.
+- **Closing** means hanging up: the harness closes its side of the pair, and the kernel sends `SIGHUP`. It can't signal the shell itself, because `sudo` runs as root.
 
 ### Cluster readiness
 
@@ -218,6 +230,7 @@ dotnet run --project src/KubernetesLearning.Sbx -- create
 | `sbx list` | The sandboxes, with their phase, creation time and nodes |
 | `sbx watch <id>` | Prints each status change until the sandbox is destroyed |
 | `sbx topology <id>` | Prints the cluster's phase, its snapshot, then every diff and event, until the sandbox is destroyed. It uses the sandbox's one `Connect` stream, so don't run it against a sandbox that `api` is using: the two would keep taking the stream from each other. |
+| `sbx shell <id>` | Opens the learner's terminal, as the browser does, until its shell exits. It uses the sandbox's one `Connect` stream and its one terminal, so it takes both from an `api` that is using the sandbox. |
 | `sbx exec <id> [--node <name>] [--every <seconds>] [--] <command> [<args>...]` | Runs the command on the workstation, or on a node with `--node`, prints its stdout and stderr, and exits with its exit code. With `--every`, it runs the command again every few seconds on one session until Ctrl-C, and prints the link's changes, which shows a redial at work. |
 | `sbx destroy <id>` | Destroys a sandbox |
 
@@ -271,7 +284,7 @@ docker exec kl-try-cp k3s kubectl get nodes
 
 They are files and not env vars on the container, because every process started with `docker exec` gets the container's env vars, the token with them.
 
-- **Users:** `learner` and `harness`, with the same uids as on the nodes. Neither has `sudo`, which isn't installed, and there is no Docker. The learner's root is inside the nodes: `ssh cp`, `ssh w1` and `ssh w2` work as either user with its own key, and `sudo` works there. A node's host key is trusted the first time it's seen.
+- **Users:** `learner` and `harness`, with the same uids as on the nodes. There is no Docker, and `learner` may run nothing through `sudo`. `harness` may run one thing, `learner`'s login shell as `learner`, through `/etc/sudoers.d/learner-shell`: that's how [the terminal](#the-learners-shell) opens, and it gives `harness` no root. The learner's root is inside the nodes: `ssh cp`, `ssh w1` and `ssh w2` work as either user with its own key, and `sudo` works there. A node's host key is trusted the first time it's seen.
 - **The harness** runs as `harness.service`, as its own user, with `Harness__Nodes` set to the three nodes, and restarts if it stops. With a setting missing it exits with code 2 and stays down, and `journalctl -u harness` names the setting.
 - **kubeconfig:** at boot, `kubeconfig@learner` and `kubeconfig@harness` fetch the cluster's admin kubeconfig from `cp` over ssh, point it at `https://cp:6443`, and write each user's own `~/.kube/config` once the API server answers. They retry every 2 s until then, and never overwrite a config that's there.
 - **The learner's limits:** 512 MiB of memory, one CPU and 256 processes, on systemd's `user-1000.slice` (CALL). They hold for every login session, so a learner's shell must be started as a login, with `su -l learner` or `sudo -u learner -i`. A plain `sudo -u learner bash` stays in the caller's cgroup and escapes them.
@@ -395,7 +408,7 @@ await foreach (var data in terminal.Output.WithCancellation(cancellationToken))
 }
 ```
 
-The real session has no terminal yet: `OpenTerminalAsync` answers `UNAVAILABLE` until sandbox#29.
+In the real session, opening a terminal closes the one before it with exit code 129, and so does losing the sandbox. A reader that falls behind by more than 1024 chunks of output loses the oldest.
 
 ### The real session
 
@@ -448,9 +461,9 @@ The other scripts start from the same cluster and loop forever too:
 sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/{Process,Sysbox}/, Diagnostics/; later Queue/, Providers/Qemu/
-│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Cluster/, Watch/, Topology/, Diagnostics/; later Faults/, Traffic/, Native/
+│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Terminals/, Native/, Cluster/, Watch/, Topology/, Diagnostics/; later Faults/, Traffic/
 │   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Fakes/Terminals/, Real/
-│   ├── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/
+│   ├── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/, Native/
 │   └── Shared/                            # Attempt.cs, compiled into the harness, envmgr and SandboxClient
 ├── tests/                                 # from Milestone 2 or 3
 │   ├── SandboxClient.Tests/
@@ -543,7 +556,7 @@ Nothing is downloaded at runtime: every image the cluster needs is baked into th
 
 Most of the [technical risks](https://github.com/kubernetes-learning-platform/docs/blob/main/ARCHITECTURE.md#10-technical-risks-read-before-milestone-1) land in this repo:
 - `KubernetesClient.Aot` has **no watch support**, so the harness reads HTTP watches through one `kubectl proxy` ([Watchers and the topology](#watchers-and-the-topology)).
-- .NET has no PTY API. Use `openpty` through P/Invoke, and **never call `fork()`** from .NET.
+- .NET has no PTY API. The harness uses `posix_openpt` and `posix_spawn` through P/Invoke ([The learner's shell](#the-learners-shell)), and **never calls `fork()`** from .NET.
 - The `api` link breaks whenever `envmgr` restarts. The relay must keep the harness connection open through a drop and resend a full snapshot on reattach. Build this in Milestone 1, not as polish.
 - `envmgr` runs on the VM host, next to the stack, and is the only thing a sandbox can reach. Keep the harness endpoint tiny: token check, then frames.
 - Scenario checks run real commands in every sandbox every few seconds, so each one must stay cheap.

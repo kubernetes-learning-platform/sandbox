@@ -21,6 +21,7 @@ public static class SbxCli
           list                    List the sandboxes
           watch <id>              Print a sandbox's status changes until it's destroyed
           topology <id>           Print a sandbox's cluster and every change to it
+          shell <id>              Open the learner's terminal; it ends when the shell exits
           exec <id> [--node <name>] [--every <seconds>] [--] <command> [<args>...]
                                   Run a command on the workstation, or on a node
           destroy <id>            Destroy a sandbox
@@ -57,6 +58,7 @@ public static class SbxCli
                 "watch" => await WatchAsync(client, SandboxIdOf(rest), output, cancellationToken),
                 "destroy" => await DestroyAsync(client, SandboxIdOf(rest), output, cancellationToken),
                 "topology" => await TopologyAsync(host, SandboxIdOf(rest), output, error, cancellationToken),
+                "shell" => await ShellAsync(host, SandboxIdOf(rest), error, cancellationToken),
                 "exec" => await ExecAsync(host, ParseExec(rest), error, cancellationToken),
                 var other => throw new UsageException($"There is no command '{other}'."),
             };
@@ -134,6 +136,13 @@ public static class SbxCli
 
         await output.WriteLineAsync("the sandbox is gone");
         return 0;
+    }
+
+    private static async Task<int> ShellAsync(Uri host, string sandboxId, TextWriter error, CancellationToken cancellationToken)
+    {
+        using var factory = new SandboxSessionFactory();
+        await using var session = await factory.OpenAsync(sandboxId, host.AbsoluteUri, cancellationToken);
+        return await TerminalSession.RunAsync(session, error, cancellationToken);
     }
 
     private static async Task<int> DestroyAsync(EnvironmentManagerClient client, string sandboxId, TextWriter output, CancellationToken cancellationToken)

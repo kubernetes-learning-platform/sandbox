@@ -2,6 +2,7 @@ using System.Threading.Channels;
 using Google.Protobuf;
 using KubernetesLearning.SandboxClient.Fakes.Scripts;
 using KubernetesLearning.SandboxClient.Fakes.Terminals;
+using KubernetesLearning.SandboxClient.Terminals;
 using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 using Duration = Google.Protobuf.WellKnownTypes.Duration;
@@ -83,7 +84,7 @@ public sealed class FakeSandboxSession : ISandboxSession
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult((LinkProblem() ?? FakeTerminal.CheckSize(cols, rows)) is { } problem
+        return Task.FromResult((LinkProblem() ?? TerminalSize.Check(cols, rows)) is { } problem
             ? new TerminalOpenResult(null, problem)
             : new TerminalOpenResult(new FakeTerminal(new FakeShell(Kubectl), LinkProblem, cols, rows, closing), null));
     }
