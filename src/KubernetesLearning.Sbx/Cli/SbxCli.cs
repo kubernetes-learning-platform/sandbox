@@ -20,6 +20,7 @@ public static class SbxCli
           create                  Create a sandbox and print its ID
           list                    List the sandboxes
           watch <id>              Print a sandbox's status changes until it's destroyed
+          topology <id>           Print a sandbox's cluster and every change to it
           exec <id> [--node <name>] [--every <seconds>] [--] <command> [<args>...]
                                   Run a command on the workstation, or on a node
           destroy <id>            Destroy a sandbox
@@ -55,6 +56,7 @@ public static class SbxCli
                 "list" when NoArguments(rest) => await ListAsync(client, output, cancellationToken),
                 "watch" => await WatchAsync(client, SandboxIdOf(rest), output, cancellationToken),
                 "destroy" => await DestroyAsync(client, SandboxIdOf(rest), output, cancellationToken),
+                "topology" => await TopologyAsync(host, SandboxIdOf(rest), output, error, cancellationToken),
                 "exec" => await ExecAsync(host, ParseExec(rest), error, cancellationToken),
                 var other => throw new UsageException($"There is no command '{other}'."),
             };
@@ -111,6 +113,26 @@ public static class SbxCli
         }
 
         await output.WriteLineAsync("destroyed");
+        return 0;
+    }
+
+    private static async Task<int> TopologyAsync(
+        Uri host,
+        string sandboxId,
+        TextWriter output,
+        TextWriter error,
+        CancellationToken cancellationToken)
+    {
+        using var factory = new SandboxSessionFactory();
+        await using var session = await factory.OpenAsync(sandboxId, host.AbsoluteUri, cancellationToken);
+        session.LinkChanged += (_, changed) => error.WriteLine($"sbx: the link is {changed.Link}");
+        var printer = new TopologyPrinter(output);
+        await foreach (var frame in session.State.WithCancellation(cancellationToken))
+        {
+            await printer.PrintAsync(frame);
+        }
+
+        await output.WriteLineAsync("the sandbox is gone");
         return 0;
     }
 

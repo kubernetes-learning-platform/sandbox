@@ -178,7 +178,7 @@ public sealed partial class HarnessRelay(SandboxRegistry registry, IHostApplicat
 
     private static SandboxPhase? PhaseOf(ClusterPhase phase) => phase switch
     {
-        ClusterPhase.Booting or ClusterPhase.NodesUp => SandboxPhase.Booting,
+        ClusterPhase.Booting or ClusterPhase.NodesUp or ClusterPhase.ControlPlaneReady => SandboxPhase.Booting,
         ClusterPhase.Ready => SandboxPhase.Ready,
         ClusterPhase.Failed => SandboxPhase.Failed,
         _ => null,

@@ -46,7 +46,7 @@ We treat a sandbox as untrusted, because the learner has a shell in it. It holds
 | `KubernetesLearning.EnvManager` | Daemon under systemd on the course VM. Sandbox lifecycle through Docker with Sysbox, or libvirt, with the warm pool, the capacity cap, the lifetime limit and re-adoption after a restart in one reconcile loop. Consumes start and teardown requests. Harness relay. | Binary → GitHub Releases |
 | `KubernetesLearning.Harness` | Native AOT program inside every sandbox. Exec, PTY, files, faults, scenario checks, Kubernetes and Docker watchers, topology, traffic probe | Binary → GitHub Releases, baked into the sandbox template |
 | `KubernetesLearning.SandboxClient` | The .NET client `api` uses: `ISandboxSession`, plus `FakeSandboxSession`, a scripted cluster for `api` tests and `web` development | NuGet → GitHub Packages |
-| `KubernetesLearning.Sbx` | Dev CLI: `sbx create \| list \| exec \| watch \| destroy` | Not shipped |
+| `KubernetesLearning.Sbx` | Dev CLI: `sbx create \| list \| watch \| topology \| exec \| destroy` | Not shipped |
 
 ## envmgr's gRPC service
 
@@ -125,12 +125,12 @@ Sandboxes keep running while `envmgr` is down, and nothing is recreated when it'
 
 ## Harness
 
-One connection, one frame router. Built so far: the connection, `Exec` (sandbox#8, sandbox#14) and the cluster's readiness (sandbox#14). The rest of this list is planned.
+One connection, one frame router. Built so far: the connection, `Exec` (sandbox#8, sandbox#14), the cluster's readiness (sandbox#14), and the Kubernetes watchers with the topology (sandbox#30). The rest of this list is planned.
 
 - **Connection:** reads `Harness__Url`, `Harness__SandboxId` and `Harness__Token` (from `/etc/kubernetes-learning/harness.env`, readable only by the `harness` user, or from env vars in the process provider), dials `envmgr`'s WebSocket endpoint and sends `Hello{sandboxId, token, version}`. One `HarnessFrame` per binary message.
 - **Handlers:** `Exec`, `Pty`, `File`, `Fault`, `Check`. `Exec` runs a command on the workstation, or on a node through `ssh <node>`. `Check` runs a scenario's `resource`, `http` and `command` checks inside the sandbox.
 - **Fault ledger:** records every fault (`StopNode`, `StopService`, `DeletePod`, `BadImage`, and later `Partition`) with its undo action, so it can be reverted and the UI can mark it.
-- **Watchers:** Kubernetes (nodes, pods, deployments, replicasets, services, endpoints, ingresses, events, with more kinds added as scenarios need them) and Docker events for the node containers.
+- **Watchers:** Kubernetes (nodes, pods, deployments, replicasets, services, EndpointSlices and events so far, with more kinds added as scenarios need them) and later Docker events for the node containers.
 - **Topology:** a normalized graph. A snapshot on connect and on every `SnapshotRequest`, then revisioned diffs.
 - **Traffic probe:** a probe pod curls a scenario's service, and the harness turns its logs into `TrafficSample` messages about once a second.
 
@@ -169,11 +169,40 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 
 ### Cluster readiness
 
-`ClusterBootstrap` runs `kubectl get nodes` every 2 s from the harness's start until every node in `Harness__Nodes` is Ready, then sends `ClusterStatus` with phase `READY`. After 5 minutes (CALL) it sends `FAILED` instead, with the nodes that aren't Ready, or that they couldn't be listed at all. Until then the harness logs why `kubectl` fails, once per reason. It then stops polling: a node that goes down later is the learner's to fix, not a failed sandbox.
+`ClusterBootstrap` checks the cluster every 2 s from the harness's start and reports each phase once, as a `ClusterStatus`. Phases only move forward, and one can be skipped:
 
-- The result is sent again on every new connection, so an `envmgr` that restarted learns it too.
+| Phase | When |
+|---|---|
+| `BOOTING` | The harness started |
+| `NODES_UP` | Every node in `Harness__Nodes` accepts a connection on port 22 |
+| `CONTROL_PLANE_READY` | `kubectl get nodes` says the first node is Ready |
+| `READY` | It says every node is |
+
+After 5 minutes (CALL) without `READY` it reports `FAILED` instead, with the nodes that aren't Ready, or that they couldn't be listed at all. Until then the harness logs why `kubectl` fails, once per reason. It then stops polling: a node that goes down later is the learner's to fix, not a failed sandbox.
+
+- The current phase is sent again on every new connection and on every `SnapshotRequest`, so an `envmgr` or `api` that restarted learns it too.
 - A cluster that came up is remembered in `~/.cluster-ready`, so a harness that restarts while a node is down still reports `READY`.
 - Without `Harness__Nodes` nothing is polled or sent.
+
+### Watchers and the topology
+
+Once the cluster is Ready, the harness watches it and sends what the canvas draws. Without `Harness__Nodes` it watches nothing.
+
+- **One `kubectl proxy`, seven streams.** `KubernetesClient.Aot` can't watch, so the harness runs `kubectl proxy` on a Unix socket in its own private folder and reads one HTTP watch per kind from it: nodes, pods, deployments, replicasets, services, EndpointSlices and events. `kubectl` keeps the kubeconfig and TLS. A `kubectl get -w` per kind can't say where its first list ends, so after a restart the harness couldn't tell which objects had been deleted meanwhile.
+- **Lists and changes.** Each watch asks for `sendInitialEvents`: the API server sends every object, then a bookmark that ends the list, then changes. A stream that ends is opened again after 2 s with a new list, which replaces the old one. `kubectl proxy` is restarted the same way.
+- **`TopologyBuilder`** turns the current objects into entities and edges. An entity's ID is its Kubernetes UID, and an edge's is `<type>:<from_id>:<to_id>`: `owns` from owner references, `runs_on` from a pod to its node, and `selects` from a service's selector to its pods, `NOT_READY` until an EndpointSlice lists the pod as ready.
+- **Revisions.** Changes within 150 ms become one new graph, and only a graph that differs gets a new revision.
+- **What a connection gets,** always in this order: the cluster's phase, a `TopologySnapshot` once every kind is listed, then `TopologyDiff`s and `ClusterEvent`s. A diff is made against the last graph that connection was sent, so a slow connection gets fewer, bigger diffs and never a gap. A `SnapshotRequest` starts over from the phase.
+- **Events** that were there before the harness started watching aren't sent. A repeated event is sent again with its new count. `involved_id` is empty when the object isn't in the topology.
+
+Health follows what the learner sees in `kubectl get`:
+
+| Kind | Health |
+|---|---|
+| Node | `OK` when Ready, `WARNING` when cordoned, `ERROR` when not Ready |
+| Pod | `OK` when every container is ready or the pod succeeded, `PROGRESSING` while it starts, `WARNING` when it can't be scheduled or stopped being ready, `ERROR` with the container's reason (`CrashLoopBackOff`, `ImagePullBackOff`), `UNKNOWN` when its node isn't Ready, `TERMINATING` while it's deleted |
+| ReplicaSet, Deployment | `OK` when all replicas are ready (for a deployment, also updated), `PROGRESSING` on the way there, `WARNING` when a pod of theirs is in trouble, `ERROR` when Kubernetes gave up on the rollout or can't create pods |
+| Service | `OK`; its edges show which pods are ready |
 
 ## sbx
 
@@ -188,6 +217,7 @@ dotnet run --project src/KubernetesLearning.Sbx -- create
 | `sbx create` | Creates a sandbox and prints its ID |
 | `sbx list` | The sandboxes, with their phase, creation time and nodes |
 | `sbx watch <id>` | Prints each status change until the sandbox is destroyed |
+| `sbx topology <id>` | Prints the cluster's phase, its snapshot, then every diff and event, until the sandbox is destroyed. It uses the sandbox's one `Connect` stream, so don't run it against a sandbox that `api` is using: the two would keep taking the stream from each other. |
 | `sbx exec <id> [--node <name>] [--every <seconds>] [--] <command> [<args>...]` | Runs the command on the workstation, or on a node with `--node`, prints its stdout and stderr, and exits with its exit code. With `--every`, it runs the command again every few seconds on one session until Ctrl-C, and prints the link's changes, which shows a redial at work. |
 | `sbx destroy <id>` | Destroys a sandbox |
 
@@ -418,7 +448,7 @@ The other scripts start from the same cluster and loop forever too:
 sandbox/
 ├── src/
 │   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/{Process,Sysbox}/, Diagnostics/; later Queue/, Providers/Qemu/
-│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Cluster/, Diagnostics/; later Faults/, Watch/, Topology/, Traffic/, Native/
+│   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Cluster/, Watch/, Topology/, Diagnostics/; later Faults/, Traffic/, Native/
 │   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Fakes/Terminals/, Real/
 │   ├── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/
 │   └── Shared/                            # Attempt.cs, compiled into the harness, envmgr and SandboxClient
@@ -512,7 +542,7 @@ Nothing is downloaded at runtime: every image the cluster needs is baked into th
 ## Known technical risks
 
 Most of the [technical risks](https://github.com/kubernetes-learning-platform/docs/blob/main/ARCHITECTURE.md#10-technical-risks-read-before-milestone-1) land in this repo:
-- `KubernetesClient.Aot` has **no watch support**, so the harness watches through `kubectl get -w` subprocesses.
+- `KubernetesClient.Aot` has **no watch support**, so the harness reads HTTP watches through one `kubectl proxy` ([Watchers and the topology](#watchers-and-the-topology)).
 - .NET has no PTY API. Use `openpty` through P/Invoke, and **never call `fork()`** from .NET.
 - The `api` link breaks whenever `envmgr` restarts. The relay must keep the harness connection open through a drop and resend a full snapshot on reattach. Build this in Milestone 1, not as polish.
 - `envmgr` runs on the VM host, next to the stack, and is the only thing a sandbox can reach. Keep the harness endpoint tiny: token check, then frames.
