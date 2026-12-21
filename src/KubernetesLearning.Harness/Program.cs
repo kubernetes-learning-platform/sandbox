@@ -4,6 +4,7 @@ using KubernetesLearning.Harness.Cluster;
 using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Handlers;
 using KubernetesLearning.Harness.Hosting;
+using KubernetesLearning.Harness.Topology;
 using KubernetesLearning.Harness.Transport;
 
 using var stopping = new CancellationTokenSource();
@@ -31,10 +32,13 @@ catch (HarnessSettingsException exception)
 Log.Info($"harness {HarnessVersion.Current} for sandbox {settings.SandboxId}");
 var readyFile = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ClusterBootstrap.ReadyFileName);
+var bootstrap = new ClusterBootstrap(settings.Nodes, readyFile, TimeProvider.System);
+var state = new StatePublisher(bootstrap, TimeProvider.System);
 var host = new HarnessHost(
     new WebSocketTransport(settings, TimeProvider.System),
-    new FrameRouter(new ExecHandler(settings.Nodes, TimeProvider.System)),
-    new ClusterBootstrap(settings.Nodes, readyFile, TimeProvider.System));
+    new FrameRouter(new ExecHandler(settings.Nodes, TimeProvider.System), state),
+    bootstrap,
+    state);
 await host.RunAsync(stopping.Token);
 Log.Info("harness stopped");
 return 0;

@@ -1,9 +1,9 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net.Sockets;
 using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Processes;
-using KubernetesLearning.Harness.Transport;
 using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
@@ -17,6 +17,12 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
 
     private static readonly TimeSpan pollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan pollTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan sshTimeout = TimeSpan.FromSeconds(1);
+
+    private const int SshPort = 22;
+
+    private static readonly ClusterPhase[] order =
+        [ClusterPhase.Booting, ClusterPhase.NodesUp, ClusterPhase.ControlPlaneReady, ClusterPhase.Ready, ClusterPhase.Failed];
 
     private static readonly string[] getNodes =
     [
@@ -24,8 +30,14 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
         """jsonpath={range .items[*]}{.metadata.name} {.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}""",
     ];
 
-    private readonly TaskCompletionSource<ClusterStatus> finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private string? lastProblem;
+
+    public event EventHandler? StatusChanged;
+
+    public ClusterStatus? Status { get; private set; }
+
+    public Task<bool> Ready => finished.Task;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -36,10 +48,11 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
 
         if (File.Exists(readyFile))
         {
-            Finish(ClusterPhase.Ready, "The cluster was already up when the harness started.");
+            Report(ClusterPhase.Ready, "The cluster was already up when the harness started.");
             return;
         }
 
+        Report(ClusterPhase.Booting, "The nodes are starting.");
         await Attempt.UnlessCancelledAsync(() => PollAsync(cancellationToken), cancellationToken);
     }
 
@@ -49,36 +62,64 @@ public sealed class ClusterBootstrap(IReadOnlyList<string> nodes, string readyFi
         IReadOnlyCollection<string>? ready = null;
         while (time.GetElapsedTime(started) < BootTimeout)
         {
+            if (Status?.Phase == ClusterPhase.Booting && await AllNodesAnswerAsync(cancellationToken))
+            {
+                Report(ClusterPhase.NodesUp, "Every node runs. The control plane is starting.");
+            }
+
             ready = await ReadyNodesAsync(cancellationToken) ?? ready;
             if (ready is not null && nodes.All(ready.Contains))
             {
                 RememberReady();
-                Finish(ClusterPhase.Ready, $"{string.Join(", ", nodes)} are Ready.");
+                Report(ClusterPhase.Ready, $"{string.Join(", ", nodes)} are Ready.");
                 return;
+            }
+
+            if (ready?.Contains(nodes[0]) == true)
+            {
+                Report(ClusterPhase.ControlPlaneReady, $"{nodes[0]} is Ready. The workers are joining.");
             }
 
             await Task.Delay(pollInterval, time, cancellationToken);
         }
 
         var limit = string.Create(CultureInfo.InvariantCulture, $"{BootTimeout.TotalMinutes:0} minutes");
-        Finish(ClusterPhase.Failed, ready is null
+        Report(ClusterPhase.Failed, ready is null
             ? $"Couldn't list the cluster's nodes within {limit}."
             : $"Not Ready after {limit}: {string.Join(", ", nodes.Where(node => !ready.Contains(node)))}.");
     }
 
-    public async Task ReportAsync(HarnessConnection connection)
+    private void Report(ClusterPhase phase, string message)
     {
-        ArgumentNullException.ThrowIfNull(connection);
-        if (await Attempt.UnlessCancelledAsync(() => finished.Task.WaitAsync(connection.Closed), connection.Closed))
+        if (Status is { } status && Array.IndexOf(order, phase) <= Array.IndexOf(order, status.Phase))
         {
-            await connection.SendAsync(new HarnessFrame { ClusterStatus = await finished.Task });
+            return;
+        }
+
+        Log.Info($"cluster {phase}: {message}");
+        Status = new ClusterStatus { Phase = phase, Message = message };
+        StatusChanged?.Invoke(this, EventArgs.Empty);
+        if (phase is ClusterPhase.Ready or ClusterPhase.Failed)
+        {
+            finished.TrySetResult(phase == ClusterPhase.Ready);
         }
     }
 
-    private void Finish(ClusterPhase phase, string message)
+    private async Task<bool> AllNodesAnswerAsync(CancellationToken cancellationToken)
     {
-        Log.Info($"cluster {phase}: {message}");
-        finished.TrySetResult(new ClusterStatus { Phase = phase, Message = message });
+        var answers = await Task.WhenAll(nodes.Select(node => AnswersAsync(node, cancellationToken)));
+        return answers.All(answered => answered);
+    }
+
+    private async Task<bool> AnswersAsync(string node, CancellationToken cancellationToken)
+    {
+        using var client = new TcpClient();
+        using var limit = new CancellationTokenSource(sshTimeout, time);
+        using var either = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
+        var failure = await Attempt.RunAsync<SocketException, OperationCanceledException>(
+            () => client.ConnectAsync(node, SshPort, either.Token).AsTask());
+        cancellationToken.ThrowIfCancellationRequested();
+        return failure is null;
     }
 
     private void RememberReady()

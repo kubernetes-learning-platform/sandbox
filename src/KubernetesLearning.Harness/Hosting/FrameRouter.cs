@@ -1,13 +1,14 @@
 using System.Collections.Concurrent;
 using KubernetesLearning.Harness.Diagnostics;
 using KubernetesLearning.Harness.Handlers;
+using KubernetesLearning.Harness.Topology;
 using KubernetesLearning.Harness.Transport;
 using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.Harness.Hosting;
 
-public sealed class FrameRouter(ExecHandler exec)
+public sealed class FrameRouter(ExecHandler exec, StatePublisher state)
 {
     private readonly ConcurrentDictionary<Task, byte> running = new();
 
@@ -19,6 +20,9 @@ public sealed class FrameRouter(ExecHandler exec)
         {
             case HarnessFrame.BodyOneofCase.Exec:
                 Track(Task.Run(() => exec.RunAsync(frame.Exec, connection)), $"exec {frame.Exec.RequestId}");
+                break;
+            case HarnessFrame.BodyOneofCase.SnapshotRequest:
+                state.RequestSnapshot(connection);
                 break;
             default:
                 Log.Info($"ignoring {frame.BodyCase} from envmgr: not supported yet");
