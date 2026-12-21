@@ -14,7 +14,7 @@ esac
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
-  bash-completion ca-certificates curl dbus iproute2 less libpam-systemd nano openssh-client systemd systemd-sysv
+  bash-completion ca-certificates curl dbus iproute2 less libpam-systemd nano openssh-client sudo systemd systemd-sysv
 rm -rf /var/lib/apt/lists/*
 
 kubectl=$(mktemp)
@@ -29,6 +29,8 @@ useradd --create-home --shell /bin/bash --uid 1001 harness
 
 install -d -m 0755 /etc/kubelab /etc/kubelab/ssh /etc/kubernetes-learning
 install -D -m 0644 "$files/ssh.conf" /etc/ssh/ssh_config.d/kubelab.conf
+install -D -m 0440 "$files/learner-shell.sudoers" /etc/sudoers.d/learner-shell
+visudo --check --quiet
 install -D -m 0644 "$files/learner.slice.conf" /etc/systemd/system/user-1000.slice.d/kubelab.conf
 install -m 0644 "$files/harness.service" "$files/kubeconfig@.service" /etc/systemd/system/
 install -D -m 0755 "$files/fetch-kubeconfig" /usr/local/libexec/kubelab/fetch-kubeconfig

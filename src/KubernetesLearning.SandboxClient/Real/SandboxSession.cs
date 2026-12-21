@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Threading.Channels;
 using Google.Protobuf;
 using Grpc.Core;
+using KubernetesLearning.SandboxClient.Terminals;
 using KubernetesLearning.Shared;
 using KubernetesLearning.V1;
 
@@ -26,6 +27,7 @@ public sealed class SandboxSession : ISandboxSession
     private readonly TaskCompletionSource firstAttempt = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Backoff backoff = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), Random.Shared);
     private readonly Task run;
+    private SandboxTerminal? terminal;
     private ChannelWriter<HarnessFrame>? outgoing;
     private SandboxLink link = SandboxLink.Reconnecting;
     private uint reconnectAttempt;
@@ -116,11 +118,26 @@ public sealed class SandboxSession : ISandboxSession
         }
     }
 
-    public Task<TerminalOpenResult> OpenTerminalAsync(uint cols, uint rows, CancellationToken cancellationToken = default)
+    public async Task<TerminalOpenResult> OpenTerminalAsync(uint cols, uint rows, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(new TerminalOpenResult(null, Fail(ErrorCode.Unavailable, "The real sandbox has no terminal yet.")));
+        if ((LinkProblem() ?? TerminalSize.Check(cols, rows)) is { } refused)
+        {
+            return new TerminalOpenResult(null, refused);
+        }
+
+        var opened = new SandboxTerminal(Guid.NewGuid().ToString(), SendAsync);
+        var before = Interlocked.Exchange(ref terminal, opened);
+        before?.Close(SandboxTerminal.HungUp);
+        var frame = new HarnessFrame { PtyOpen = new PtyOpen { PtyId = opened.Id, Cols = cols, Rows = rows } };
+        if (await SendAsync(frame, cancellationToken).ConfigureAwait(false) is { } problem)
+        {
+            opened.Close(SandboxTerminal.HungUp);
+            return new TerminalOpenResult(null, problem);
+        }
+
+        return new TerminalOpenResult(opened, null);
     }
 
     public async Task RequestSnapshotAsync(CancellationToken cancellationToken = default)
@@ -159,6 +176,7 @@ public sealed class SandboxSession : ISandboxSession
         {
             frames.Writer.TryComplete();
             FailPending(Fail(ErrorCode.Unavailable, "The session was closed.", retryable: true));
+            Volatile.Read(ref terminal)?.Close(null);
             stopping.Dispose();
         }
     }
@@ -297,6 +315,12 @@ public sealed class SandboxSession : ISandboxSession
                 }
 
                 break;
+            case HarnessFrame.BodyOneofCase.PtyOutput:
+                TerminalOf(frame.PtyOutput.PtyId)?.Append(frame.PtyOutput.Data);
+                break;
+            case HarnessFrame.BodyOneofCase.PtyClosed:
+                TerminalOf(frame.PtyClosed.PtyId)?.Close(frame.PtyClosed.ExitCode);
+                break;
             case HarnessFrame.BodyOneofCase.Snapshot:
                 lock (gate)
                 {
@@ -353,6 +377,7 @@ public sealed class SandboxSession : ISandboxSession
         }
 
         FailPending(error);
+        Volatile.Read(ref terminal)?.Close(SandboxTerminal.HungUp);
         frames.Writer.TryComplete();
     }
 
@@ -373,6 +398,36 @@ public sealed class SandboxSession : ISandboxSession
         }
 
         LinkChanged?.Invoke(this, changed);
+    }
+
+    private SandboxTerminal? TerminalOf(string id) => Volatile.Read(ref terminal) is { } open && open.Id == id ? open : null;
+
+    private Error? LinkProblem()
+    {
+        lock (gate)
+        {
+            return gone is not null ? gone.Clone()
+                : link != SandboxLink.Live || outgoing is null ? Fail(ErrorCode.Unavailable, downReason, retryable: true)
+                : null;
+        }
+    }
+
+    private async Task<Error?> SendAsync(HarnessFrame frame, CancellationToken cancellationToken)
+    {
+        ChannelWriter<HarnessFrame> writer;
+        lock (gate)
+        {
+            if (LinkProblem() is { } problem)
+            {
+                return problem;
+            }
+
+            writer = outgoing!;
+        }
+
+        return await Attempt.RunAsync<ChannelClosedException>(() => writer.WriteAsync(frame, cancellationToken).AsTask()).ConfigureAwait(false) is null
+            ? null
+            : Fail(ErrorCode.Unavailable, "The link to the sandbox dropped.", retryable: true);
     }
 
     private void FailPending(Error error)

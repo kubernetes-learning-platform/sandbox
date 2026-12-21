@@ -8,11 +8,11 @@ using KubernetesLearning.V1;
 
 namespace KubernetesLearning.Harness.Hosting;
 
-public sealed class FrameRouter(ExecHandler exec, StatePublisher state)
+public sealed class FrameRouter(ExecHandler exec, PtyHandler terminals, StatePublisher state)
 {
     private readonly ConcurrentDictionary<Task, byte> running = new();
 
-    public Task RouteAsync(HarnessFrame frame, HarnessConnection connection)
+    public async Task RouteAsync(HarnessFrame frame, HarnessConnection connection)
     {
         ArgumentNullException.ThrowIfNull(frame);
         ArgumentNullException.ThrowIfNull(connection);
@@ -24,12 +24,19 @@ public sealed class FrameRouter(ExecHandler exec, StatePublisher state)
             case HarnessFrame.BodyOneofCase.SnapshotRequest:
                 state.RequestSnapshot(connection);
                 break;
+            case HarnessFrame.BodyOneofCase.PtyOpen:
+                await terminals.OpenAsync(frame.PtyOpen, connection);
+                break;
+            case HarnessFrame.BodyOneofCase.PtyInput:
+                await terminals.WriteAsync(frame.PtyInput, connection);
+                break;
+            case HarnessFrame.BodyOneofCase.PtyResize:
+                await terminals.ResizeAsync(frame.PtyResize, connection);
+                break;
             default:
                 Log.Info($"ignoring {frame.BodyCase} from envmgr: not supported yet");
                 break;
         }
-
-        return Task.CompletedTask;
     }
 
     public async Task WaitForHandlersAsync(TimeSpan limit)

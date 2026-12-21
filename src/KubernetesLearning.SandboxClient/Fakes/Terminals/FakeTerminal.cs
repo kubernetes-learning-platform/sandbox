@@ -1,6 +1,7 @@
 using System.Text;
 using System.Threading.Channels;
 using Google.Protobuf;
+using KubernetesLearning.SandboxClient.Terminals;
 using KubernetesLearning.V1;
 
 namespace KubernetesLearning.SandboxClient.Fakes.Terminals;
@@ -49,11 +50,6 @@ internal sealed class FakeTerminal : ISandboxTerminal
         }
     }
 
-    public static Error? CheckSize(uint cols, uint rows) =>
-        cols is > 0 and <= ushort.MaxValue && rows is > 0 and <= ushort.MaxValue
-            ? null
-            : new Error { Code = ErrorCode.InvalidArgument, Message = $"A terminal needs 1 to {ushort.MaxValue} columns and rows." };
-
     public Task<Error?> WriteAsync(ByteString data, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(data);
@@ -96,7 +92,7 @@ internal sealed class FakeTerminal : ISandboxTerminal
         cancellationToken.ThrowIfCancellationRequested();
         lock (gate)
         {
-            if ((Problem() ?? CheckSize(cols, rows)) is { } problem)
+            if ((Problem() ?? TerminalSize.Check(cols, rows)) is { } problem)
             {
                 return Task.FromResult<Error?>(problem);
             }
