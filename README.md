@@ -22,7 +22,7 @@ Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-pl
 
 Each session runs in its own disposable sandbox with a 3-node Kubernetes cluster. The nodes are small machines: Sysbox system containers running systemd, sshd and k3s, so `ssh w2` and `systemctl` work. Next to them, the workstation holds the learner's shell and the harness: the sandbox VM itself when the host has KVM, or a Sysbox container when it doesn't ([ADR 0004](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0004-node-machines-in-the-sandbox.md)). This repo holds the software that creates the sandbox, talks to it and deletes it.
 
-- **`envmgr`** runs as a systemd service on the course VM. It keeps a pool of ready sandboxes, assigns one when a session starts, deletes it when the session ends, and enforces the host's capacity limit. It also relays every message between `api` and the sandbox.
+- **`envmgr`** runs as a systemd service on the course VM. It creates a sandbox when a session starts, deletes it when the session ends, and enforces the host's capacity limit. It also relays every message between `api` and the sandbox.
 - **`harness`** runs on every sandbox's workstation, as its own user. It runs commands, provides the terminal, reads and writes files, injects faults for scenarios, runs their checks, and watches the cluster to report changes.
 - **`SandboxClient`** is the library `api` uses to work with a sandbox. It has one interface, and a fake sandbox for development without a real one.
 
@@ -30,12 +30,12 @@ We treat a sandbox as untrusted, because the learner has a shell in it. It holds
 
 ### Sandbox lifecycle
 
-1. A start request arrives from the work queue. The consumers take it only when there is room.
-2. The reconciler and the provider supply a sandbox, either from the warm pool or newly created: a set of Sysbox containers on their own Docker network, or a linked clone of the template VM. Each gets a one-time token.
+1. A start request arrives from the work queue. `envmgr` takes it only when there is room.
+2. The provider creates a sandbox: a set of Sysbox containers on their own Docker network, or a linked clone of the template VM. Each gets a one-time token.
 3. The sandbox boots and the cluster starts. The harness connects to `envmgr`'s WebSocket endpoint and proves itself with the token.
 4. `api` opens a `Connect` stream on the gRPC service. The relay pairs this stream with the harness connection.
 5. Frames flow in both directions: commands and terminal input to the sandbox, output and cluster changes back. The watchers turn Kubernetes and Docker events into a topology snapshot followed by diffs.
-6. When the session ends, a teardown request deletes the sandbox, and the reconciler refills the pool.
+6. When the session ends, a teardown request deletes the sandbox, which makes room for the next start.
 
 `api` runs in the stack on the same VM and never talks to a sandbox directly. [ADR 0003](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0003-course-vm-hosting.md) describes the hosting, and [ADR 0002](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0002-learner-driven-scenarios-and-scale-target.md) explains the queue.
 
@@ -43,14 +43,14 @@ We treat a sandbox as untrusted, because the learner has a shell in it. It holds
 
 | Project | What it is | Ships as |
 |---|---|---|
-| `KubernetesLearning.EnvManager` | Daemon under systemd on the course VM. Sandbox lifecycle through Docker with Sysbox, or libvirt, with the warm pool, the capacity cap, the lifetime limit and re-adoption after a restart in one reconcile loop. Consumes start and teardown requests. Harness relay. | Binary → GitHub Releases |
+| `KubernetesLearning.EnvManager` | Daemon under systemd on the course VM. Sandbox lifecycle through Docker with Sysbox, or libvirt, with the capacity cap, the lifetime limit and re-adoption after a restart. Consumes start and teardown requests. Harness relay. | Binary → GitHub Releases |
 | `KubernetesLearning.Harness` | Native AOT program inside every sandbox. Exec, PTY, files, faults, scenario checks, Kubernetes and Docker watchers, topology, traffic probe | Binary → GitHub Releases, baked into the sandbox template |
 | `KubernetesLearning.SandboxClient` | The .NET client `api` uses: `ISandboxSession`, plus `FakeSandboxSession`, a scripted cluster for `api` tests and `web` development | NuGet → GitHub Packages |
 | `KubernetesLearning.Sbx` | Dev CLI: `sbx create \| list \| watch \| topology \| shell \| exec \| destroy` | Not shipped |
 
 ## envmgr's gRPC service
 
-One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that only the stack can reach (CALL). Plain HTTP/2 without TLS, since `api` is on the same machine. Built so far: every method below (sandbox#9), on the process and Sysbox providers. The work queue and the QEMU provider come later.
+One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that only the stack can reach (CALL). Plain HTTP/2 without TLS, since `api` is on the same machine. Built so far: every method below (sandbox#9), on the process and Sysbox providers. The QEMU provider comes later.
 
 | Method | Purpose |
 |---|---|
@@ -86,14 +86,14 @@ One service, `EnvironmentManagerService`, on `Grpc__Listen`, a host address that
 ### Tokens and the state dir
 
 - A token, 32 random bytes in base64url, is made when the sandbox is created and belongs to it until it's destroyed; redials reuse it. `envmgr` stores only its SHA-256, compares in constant time and never logs either.
-- `StateStore` keeps one file per sandbox, `StateDir/sandboxes/<id>.json`, with the ID, the token's hash, the creation time and whether creating it finished. The folder and the files are set to `0700` and `0600` on every start and write, even when they already exist. A file is written before the provider creates the sandbox and deleted after the provider has deleted it.
+- `StateStore` keeps one file per sandbox, `StateDir/sandboxes/<id>.json`, with the ID, the token's hash, the creation time, the ID of the start request it's for, and whether creating it finished. The folder and the files are set to `0700` and `0600` on every start and write, even when they already exist. A file is written before the provider creates the sandbox and deleted after the provider has deleted it.
 - At start, `envmgr` deletes the state files of sandboxes its provider doesn't list. The ones it does list are adopted, as below.
 
 ### After a restart
 
 Sandboxes keep running while `envmgr` is down, and nothing is recreated when it's back. For each one the provider lists at start:
 
-- **Known and finished:** its state file says creating it finished. It's adopted with its ID, token and creation time, and is `BOOTING` until its harness redials, within about 30 s, and reports the cluster again. `WatchSandbox` and `Connect` work at once. The first `Connect` counts as a reattach, so the harness gets a `SnapshotRequest`.
+- **Known and finished:** its state file says creating it finished. It's adopted with its ID, token, creation time and start request, and is `BOOTING` until its harness redials, within about 30 s, and reports the cluster again. `WatchSandbox` and `Connect` work at once. The first `Connect` counts as a reattach, so the harness gets a `SnapshotRequest`.
 - **Known, but its workstation has stopped:** it's adopted and becomes `FAILED`, as when that happens while `envmgr` runs.
 - **Unknown or never finished:** it has no readable state file, or `envmgr` stopped in the middle of creating it, so nobody has its ID. Its containers can't tell: Docker finishes starting them without `envmgr`. It's destroyed in the background. It shows as `DESTROYING` and counts towards `Sandbox__MaxConcurrent` until it's gone, and `envmgr` answers meanwhile.
 
@@ -102,25 +102,29 @@ Sandboxes keep running while `envmgr` is down, and nothing is recreated when it'
 | Setting | Default | What it is |
 |---|---|---|
 | `Provider` | none | `Sysbox` or `Process`. `Qemu` (sandbox#19) isn't built yet; anything else fails at startup. |
-| `Grpc__Listen` | `127.0.0.1:7070` | The gRPC service's IP address and port |
+| `Grpc__Listen` | `127.0.0.1:7070` | The gRPC service's IP address and port. `envmgr` sends it to `api` as each sandbox's `host`, so with `RabbitMq__Url` it must be one address `api` can reach, and all addresses are refused. |
 | `Harness__Listen` | `127.0.0.1:7071` | The harness endpoint's IP address and port, on a port of its own. `Provider=Sysbox` needs one address that sandboxes can reach, and refuses loopback and all addresses. |
 | `Sandbox__MaxConcurrent` | `1` | The most sandboxes at once, counting each one until it's destroyed |
+| `Sandbox__MaxLifetime` | `04:00:00` | How long a sandbox may exist, as hours, minutes and seconds, less than a day. Keep it above `api`'s `Session__MaxLifetime`, so it acts only when `api` didn't end the session. |
+| `RabbitMq__Url` | none | The work queue, an `amqp://` or `amqps://` address with its user and password. Without it, sandboxes come only from `CreateSandbox`. |
 | `StateDir` | `/var/lib/kubernetes-learning` | Where the `sandboxes/` folder of state files goes |
 | `Process__HarnessPath` | none | With `Provider=Process` only, and required: the harness executable |
 | `Sysbox__NodeImage` | `ghcr.io/kubernetes-learning-platform/sandbox-node:v<envmgr's version>` | With `Provider=Sysbox` only: the node image |
 | `Sysbox__WorkstationImage` | `ghcr.io/kubernetes-learning-platform/sandbox-workstation:v<envmgr's version>` | With `Provider=Sysbox` only: the workstation image |
 
-`RabbitMq__Url`, `Libvirt__Uri`, `Qemu__TemplateImage`, `Qemu__StoragePool`, `Sandbox__Subnet`, `WarmPool__Size` and `Sandbox__MaxLifetime` come with later issues. A missing or invalid setting, or a `StateDir` that can't be created, is named on stderr, and `envmgr` exits with code 2. When Docker can't be reached at start, it exits with code 1, so systemd tries again. It logs to the console, with only warnings from ASP.NET Core itself.
+`Libvirt__Uri`, `Qemu__TemplateImage`, `Qemu__StoragePool` and `Sandbox__Subnet` come with later issues. A missing or invalid setting, or a `StateDir` that can't be created, is named on stderr, and `envmgr` exits with code 2. When Docker can't be reached at start, it exits with code 1, so systemd tries again. It logs to the console, with only warnings from ASP.NET Core itself.
 
 ## Work queue
 
-`api` publishes start and teardown requests to RabbitMQ in the stack, and `envmgr` connects to it on the same VM with its own credentials. Only these requests use the queue; everything live streams directly ([ADR 0002](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0002-learner-driven-scenarios-and-scale-target.md)).
+`api` publishes start and teardown requests to RabbitMQ in the stack, and `envmgr` connects to it with its own credentials. The queues, their settings and the rules are in [work-queue.md](https://github.com/kubernetes-learning-platform/docs/blob/main/plans/work-queue.md); a setting that differs from `api`'s makes RabbitMQ refuse the queue. Only these requests use the queue; everything live streams directly ([ADR 0002](https://github.com/kubernetes-learning-platform/docs/blob/main/adr/0002-learner-driven-scenarios-and-scale-target.md)).
 
-- `envmgr` consumes with manual acks. It takes a warm sandbox or clones one, and pauses its consumer when no warm sandbox is free and it's at `Sandbox__MaxConcurrent`, which counts every running sandbox.
-- Redeliveries happen, so it records `requestId` with the sandbox and handles repeats idempotently.
-- It publishes `ProvisionResult{requestId, sandboxId, host}`, then acks. `host` is its own gRPC address.
-- After repeated failures, a request dead-letters and `api` marks the session failed.
-- A second sandbox host later is one more consumer, with no scheduler to write.
+- **One start at a time.** `WorkQueueWorker` waits until there's room, takes one message from `sandbox.provision` and stops consuming, creates the sandbox, publishes the `ProvisionResult`, waits for the broker to confirm it, and acks. So at `Sandbox__MaxConcurrent` the other starts wait in the queue, and any sandbox that goes away, by whatever route, lets the next one in.
+- **Teardowns** have their own channel, so they're taken even when there's no room. A sandbox that doesn't exist counts as done. A destroy that fails goes back to the queue after 5 s.
+- **Redeliveries.** The start request's ID is kept with the sandbox, in its state file too. The same request again gets the same sandbox, unless that one is being destroyed.
+- **`ProvisionResult`** has the sandbox's ID and its `host`, `http://` and `Grpc__Listen`. A create that fails is an answer too: a `failed` result with a message for the learner, and the cause is only in `envmgr`'s log.
+- **Messages it can't read,** or whose IDs aren't valid, go straight to the dead-letter queue. After four deliveries, any message does. `api` reads those queues and marks the session failed.
+- **The connection.** `envmgr` starts and serves gRPC without the broker. When the connection, a channel or a consumer closes, it drops everything and connects again after 5 s. It doesn't use the client's automatic recovery, which covers neither a failed first connection nor a channel the broker closed.
+- A second sandbox host later is one more consumer of `sandbox.provision`, with no scheduler to write, but it needs a teardown queue per host.
 - The harness never touches the broker, and sandboxes can't reach it.
 
 ## Harness
@@ -331,9 +335,9 @@ Booting is what limits the host, not memory: every node unpacks k3s's images, so
 - With the QEMU provider, sandboxes sit on their own isolated libvirt network (`10.67.0.0/24`), with no route to the internet or the host network. With the Sysbox provider, each session gets its own Docker network under the same rule.
 - `envmgr`'s harness endpoint listens on `10.67.0.1:7071` there, and on Docker's bridge address, `172.20.0.1:7071`, with the Sysbox provider. It is the **only** address outside itself that a sandbox can reach. nftables rules (in `platform/deploy/vm/`) drop traffic to the internet, the Tailscale address, the stack and other sandboxes.
 
-### Reconcile loop
+### Sandboxes that stay too long
 
-`envmgr` doesn't use Terraform or similar for sandboxes. One loop compares the desired state (`WarmPool__Size` idle sandboxes plus the ones in use, never more than `Sandbox__MaxConcurrent` in total) with the sandboxes the provider lists, then clones or deletes until they match. It also deletes sandboxes past `Sandbox__MaxLifetime` and sandboxes it has no record of. libvirt (or Docker) is the source of truth; `envmgr` only stores tokens and IP leases.
+`envmgr` doesn't use Terraform or similar for sandboxes. libvirt (or Docker) is the source of truth for which ones exist, and `envmgr` stores only their tokens and state. At start it [adopts or destroys](#after-a-restart) what it finds. After that, `SandboxSweep` looks every 30 s and destroys a sandbox that is older than `Sandbox__MaxLifetime`, counted from its creation and across restarts, and tries again when an earlier destroy failed, so a stuck one doesn't take up room for good.
 
 ### When the api link drops
 
@@ -460,7 +464,7 @@ The other scripts start from the same cluster and loop forever too:
 ```
 sandbox/
 ├── src/
-│   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Relay/, Lifecycle/, Providers/{Process,Sysbox}/, Diagnostics/; later Queue/, Providers/Qemu/
+│   ├── KubernetesLearning.EnvManager/     # envmgr: Grpc/, Queue/, Relay/, Lifecycle/, Providers/{Process,Sysbox}/, Diagnostics/; later Providers/Qemu/
 │   ├── KubernetesLearning.Harness/        # harness, Native AOT: Hosting/, Transport/, Handlers/, Processes/, Terminals/, Native/, Cluster/, Watch/, Topology/, Diagnostics/; later Faults/, Traffic/
 │   ├── KubernetesLearning.SandboxClient/  # ISandboxSession, the factory and AddSandboxClient, Fakes/, Fakes/Scripts/, Fakes/Terminals/, Real/
 │   ├── KubernetesLearning.Sbx/            # sbx, the dev CLI: Cli/, Native/

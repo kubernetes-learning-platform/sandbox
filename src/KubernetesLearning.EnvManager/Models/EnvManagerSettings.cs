@@ -10,6 +10,8 @@ public sealed record EnvManagerSettings(
     IPEndPoint GrpcListen,
     IPEndPoint HarnessListen,
     int MaxConcurrent,
+    TimeSpan MaxLifetime,
+    Uri? RabbitMqUrl,
     string StateDir,
     string? ProcessHarnessPath,
     string? SysboxNodeImage,
@@ -19,6 +21,8 @@ public sealed record EnvManagerSettings(
     public const string GrpcListenKey = "Grpc:Listen";
     public const string HarnessListenKey = "Harness:Listen";
     public const string MaxConcurrentKey = "Sandbox:MaxConcurrent";
+    public const string MaxLifetimeKey = "Sandbox:MaxLifetime";
+    public const string RabbitMqUrlKey = "RabbitMq:Url";
     public const string StateDirKey = "StateDir";
     public const string ProcessHarnessPathKey = "Process:HarnessPath";
     public const string SysboxNodeImageKey = "Sysbox:NodeImage";
@@ -27,6 +31,7 @@ public sealed record EnvManagerSettings(
     public const string DefaultGrpcListen = "127.0.0.1:7070";
     public const string DefaultHarnessListen = "127.0.0.1:7071";
     public const int DefaultMaxConcurrent = 1;
+    public static readonly TimeSpan DefaultMaxLifetime = TimeSpan.FromHours(4);
     public const string DefaultStateDir = "/var/lib/kubernetes-learning";
     public const string ImageRegistry = "ghcr.io/kubernetes-learning-platform";
 
@@ -58,6 +63,23 @@ public sealed record EnvManagerSettings(
             && (!int.TryParse(maxText, NumberStyles.None, CultureInfo.InvariantCulture, out maxConcurrent) || maxConcurrent < 1))
         {
             throw new EnvManagerSettingsException($"{Variable(MaxConcurrentKey)} must be a whole number of at least 1.");
+        }
+
+        var maxLifetime = DefaultMaxLifetime;
+        if (Get(MaxLifetimeKey) is { } lifetimeText
+            && (!TimeSpan.TryParseExact(lifetimeText, @"hh\:mm\:ss", CultureInfo.InvariantCulture, out maxLifetime)
+                || maxLifetime <= TimeSpan.Zero))
+        {
+            throw new EnvManagerSettingsException(
+                $"{Variable(MaxLifetimeKey)} must be hours, minutes and seconds, such as 04:00:00, and less than a day.");
+        }
+
+        var rabbitMqUrl = Get(RabbitMqUrlKey) is { } url ? QueueUrl(url) : null;
+        if (rabbitMqUrl is not null
+            && (grpcListen.Address.Equals(IPAddress.Any) || grpcListen.Address.Equals(IPAddress.IPv6Any)))
+        {
+            throw new EnvManagerSettingsException(
+                $"With {Variable(RabbitMqUrlKey)}, {Variable(GrpcListenKey)} must be one address that api can reach, not {grpcListen}, because envmgr sends it to api.");
         }
 
         var stateDir = Path.GetFullPath(Get(StateDirKey) ?? DefaultStateDir);
@@ -92,7 +114,16 @@ public sealed record EnvManagerSettings(
         }
 
         return new EnvManagerSettings(
-            provider, grpcListen, harnessListen, maxConcurrent, stateDir, harnessPath, nodeImage, workstationImage);
+            provider,
+            grpcListen,
+            harnessListen,
+            maxConcurrent,
+            maxLifetime,
+            rabbitMqUrl,
+            stateDir,
+            harnessPath,
+            nodeImage,
+            workstationImage);
     }
 
     private static IPEndPoint Endpoint(string key, string value) =>
@@ -100,6 +131,11 @@ public sealed record EnvManagerSettings(
             ? endpoint
             : throw new EnvManagerSettingsException(
                 $"{Variable(key)} must be an IP address and a port, such as 127.0.0.1:7070, not '{value}'.");
+
+    private static Uri QueueUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var url) && url.Scheme is "amqp" or "amqps"
+            ? url
+            : throw new EnvManagerSettingsException($"{Variable(RabbitMqUrlKey)} must be an amqp:// or amqps:// address.");
 
     private static string Variable(string key) => key.Replace(":", "__", StringComparison.Ordinal);
 }

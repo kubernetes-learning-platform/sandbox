@@ -4,6 +4,7 @@ using KubernetesLearning.EnvManager.Lifecycle;
 using KubernetesLearning.EnvManager.Providers;
 using KubernetesLearning.EnvManager.Providers.Process;
 using KubernetesLearning.EnvManager.Providers.Sysbox;
+using KubernetesLearning.EnvManager.Queue;
 using KubernetesLearning.EnvManager.Relay;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 
@@ -36,6 +37,8 @@ try
     builder.Services.AddSingleton<SandboxRegistry>();
     builder.Services.AddSingleton<HarnessRelay>();
     builder.Services.AddSingleton<HarnessWebSocketEndpoint>();
+    builder.Services.AddHostedService<SandboxSweep>();
+    builder.Services.AddHostedService<WorkQueueWorker>();
 
     var app = builder.Build();
     await app.Services.GetRequiredService<SandboxRegistry>().StartAsync(app.Lifetime.ApplicationStopping);
