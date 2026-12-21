@@ -13,6 +13,7 @@ public sealed partial class SandboxRegistry
     private readonly int maxConcurrent;
     private readonly TimeProvider time;
     private readonly ILogger<SandboxRegistry> logger;
+    private TaskCompletionSource roomFreed = NewSignal();
 
     public SandboxRegistry(
         ISandboxProvider provider,
@@ -33,6 +34,17 @@ public sealed partial class SandboxRegistry
     }
 
     public string Host { get; }
+
+    public bool HasRoom
+    {
+        get
+        {
+            lock (gate)
+            {
+                return sandboxes.Count < maxConcurrent;
+            }
+        }
+    }
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -66,10 +78,35 @@ public sealed partial class SandboxRegistry
         }
     }
 
-    public async Task<SandboxEntry> CreateAsync(CancellationToken cancellationToken)
+    public async Task WaitForRoomAsync(CancellationToken cancellationToken)
     {
+        while (true)
+        {
+            Task next;
+            lock (gate)
+            {
+                if (sandboxes.Count < maxConcurrent)
+                {
+                    return;
+                }
+
+                next = roomFreed.Task;
+            }
+
+            await next.WaitAsync(cancellationToken);
+        }
+    }
+
+    public async Task<SandboxEntry> CreateAsync(string? requestId, CancellationToken cancellationToken)
+    {
+        if (requestId is not null && FindByRequest(requestId) is { } existing)
+        {
+            await existing.Created.WaitAsync(cancellationToken);
+            return existing;
+        }
+
         var token = SandboxTokens.New();
-        var state = new SandboxState(SandboxIds.New(), SandboxTokens.Hash(token), time.GetUtcNow());
+        var state = new SandboxState(SandboxIds.New(), SandboxTokens.Hash(token), time.GetUtcNow(), RequestId: requestId);
         var entry = new SandboxEntry(state, provider.Nodes);
         lock (gate)
         {
@@ -137,6 +174,17 @@ public sealed partial class SandboxRegistry
         if (entry.TrySetStatus(phase, message, time.GetUtcNow()))
         {
             LogStatus(logger, entry.Id, phase, message);
+        }
+    }
+
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private SandboxEntry? FindByRequest(string requestId)
+    {
+        lock (gate)
+        {
+            return sandboxes.Values.FirstOrDefault(entry =>
+                entry.RequestId == requestId && entry.Destroying is null && entry.Status.Phase != SandboxPhase.Destroying);
         }
     }
 
@@ -209,6 +257,8 @@ public sealed partial class SandboxRegistry
         lock (gate)
         {
             sandboxes.Remove(entry.Id);
+            roomFreed.TrySetResult();
+            roomFreed = NewSignal();
         }
 
         entry.Remove();

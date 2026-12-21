@@ -16,7 +16,7 @@ public sealed class EnvironmentManagerService(
     public override async Task<CreateSandboxResponse> CreateSandbox(CreateSandboxRequest request, ServerCallContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        var entry = await registry.CreateAsync(context.CancellationToken);
+        var entry = await registry.CreateAsync(requestId: null, context.CancellationToken);
         return new CreateSandboxResponse { Sandbox = entry.Describe(registry.Host) };
     }
 

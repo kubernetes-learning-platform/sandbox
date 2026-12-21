@@ -20,6 +20,7 @@ public sealed class SandboxEntry : IDisposable
         Id = state.Id;
         TokenSha256 = state.TokenSha256;
         CreatedAt = state.CreatedAt;
+        RequestId = state.RequestId;
         Nodes = nodes;
         Link = new RelayLink(apiSeen: adopted);
         Gone = gone.Token;
@@ -31,6 +32,8 @@ public sealed class SandboxEntry : IDisposable
     public string TokenSha256 { get; }
 
     public DateTimeOffset CreatedAt { get; }
+
+    public string? RequestId { get; }
 
     public IReadOnlyList<string> Nodes { get; }
 
