@@ -13,12 +13,12 @@ public static class TerminalSession
     private const uint DefaultCols = 80;
     private const uint DefaultRows = 24;
 
-    public static async Task<int> RunAsync(ISandboxSession session, TextWriter error, CancellationToken cancellationToken)
+    public static async Task<int> RunAsync(ISandboxSession session, Target target, TextWriter error, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(error);
         var (cols, rows) = Size();
-        var opened = await session.OpenTerminalAsync(cols, rows, cancellationToken);
+        var opened = await session.OpenTerminalAsync(target, cols, rows, cancellationToken);
         if (opened.Terminal is not { } terminal)
         {
             await error.WriteLineAsync($"sbx: {opened.Error?.Code}: {opened.Error?.Message}");

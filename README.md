@@ -6,7 +6,7 @@ Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-pl
 
 **Owner:** Filip · **Status:** in progress. There are no tests yet. Built so far:
 
-- **`SandboxClient`:** the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), its boot stages and its terminal (sandbox#28), and the real `SandboxSession`, which `sbx` uses (sandbox#10).
+- **`SandboxClient`:** the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), its boot stages and its terminals (sandbox#28, sandbox#49), and the real `SandboxSession`, which `sbx` uses (sandbox#10).
 - **The harness:** its connection, exec on the workstation (sandbox#8) and on nodes, and the report that the cluster is up (sandbox#14).
 - **`envmgr`:** its gRPC service, harness endpoint and relay on the process provider (sandbox#9), and the Sysbox provider, which makes real sandboxes (sandbox#15) that outlive a restart of `envmgr` (sandbox#16).
 - **`images/`:** the node image (sandbox#12) and the workstation image (sandbox#13), which the Sysbox provider uses.
@@ -173,14 +173,15 @@ Environment variables win over `/etc/kubernetes-learning/harness.env`, which hol
 
 ### The learner's shell
 
-`PtyOpen` starts the learner's login shell on a pseudo-terminal, as `learner`, on the workstation.
+`PtyOpen` starts a shell on a pseudo-terminal, as `learner`: the login shell on the workstation, or `ssh <node>` when its `Target` is a node.
 
-- **The command** is always `sudo -n -u learner -i`. One sudoers rule in the workstation image lets `harness` run only that, and nothing as root. The `-i` makes it a login, so the [learner's limits](#the-workstation-image) hold. The shell gets `TERM` and `LANG` and nothing else from the harness.
+- **The command** is `sudo -n -u learner -i`, with `ssh cp`, `ssh w1` or `ssh w2` after it for a node in `Harness__Nodes`. One sudoers rule in the workstation image lets `harness` run only those four, and nothing as root. The `-i` makes it a login, so the [learner's limits](#the-workstation-image) hold. The shell gets `TERM` and `LANG` and nothing else from the harness.
 - **How it starts:** `posix_openpt` for the pair, then `posix_spawn` with a new session, where the shell's side of the pair is opened first and so becomes the controlling terminal. .NET can't do either, so they're P/Invoke in `Native/`, for Linux only. On a Mac the terminal says so and closes.
-- **One terminal per sandbox.** A new `PtyOpen` hangs up the one before it, so an `api` that restarted doesn't leave shells behind.
+- **Up to 6 terminals at once,** each with its own `pty_id`, and several can be on the same machine. One more, or a node the sandbox doesn't have, prints the reason and closes with 127.
+- **`PtyClose`** hangs up one terminal, or all of them when its `pty_id` is empty. `SandboxSession` sends the empty one before it opens its first terminal, so an `api` that restarted doesn't leave shells behind.
 - **It outlives the connection.** While `envmgr` is away the shell keeps running and its output waits; the next connection carries on with it.
 - **Output** goes out in `PtyOutput` frames of up to 16 KiB, at most about 3 MB a second, so `yes` can't fill the link. Input and new window sizes are applied as they arrive, also while output is waiting.
-- **The end:** `PtyClosed` comes after the last output, with the shell's exit code, or 128 plus the signal that ended it. A shell that was hung up reports 129, and so does input for a terminal the harness doesn't have, such as one from before it restarted. If the shell can't start, the reason is printed in the terminal and it closes with 127.
+- **The end:** `PtyClosed` comes after the last output, with the shell's exit code, or 128 plus the signal that ended it. A shell that was hung up reports 129, and so does input for a terminal the harness doesn't have, such as one from before it restarted. If the shell can't start, the reason is printed in the terminal and it closes with 127. A node that can't be reached, or is lost later, ends its terminal with `ssh`'s own message and 255.
 - **Closing** means hanging up: the harness closes its side of the pair, and the kernel sends `SIGHUP`. It can't signal the shell itself, because `sudo` runs as root.
 
 ### Cluster readiness
@@ -234,7 +235,7 @@ dotnet run --project src/KubernetesLearning.Sbx -- create
 | `sbx list` | The sandboxes, with their phase, creation time and nodes |
 | `sbx watch <id>` | Prints each status change until the sandbox is destroyed |
 | `sbx topology <id>` | Prints the cluster's phase, its snapshot, then every diff and event, until the sandbox is destroyed. It uses the sandbox's one `Connect` stream, so don't run it against a sandbox that `api` is using: the two would keep taking the stream from each other. |
-| `sbx shell <id>` | Opens the learner's terminal, as the browser does, until its shell exits. It uses the sandbox's one `Connect` stream and its one terminal, so it takes both from an `api` that is using the sandbox. |
+| `sbx shell <id> [--node <name>]` | Opens a terminal as the learner, on the workstation or on a node with `--node`, until its shell exits. It uses the sandbox's one `Connect` stream and hangs up the terminals that are open, so it takes both from an `api` that is using the sandbox. |
 | `sbx exec <id> [--node <name>] [--every <seconds>] [--] <command> [<args>...]` | Runs the command on the workstation, or on a node with `--node`, prints its stdout and stderr, and exits with its exit code. With `--every`, it runs the command again every few seconds on one session until Ctrl-C, and prints the link's changes, which shows a redial at work. |
 | `sbx destroy <id>` | Destroys a sandbox |
 
@@ -288,7 +289,7 @@ docker exec kl-try-cp k3s kubectl get nodes
 
 They are files and not env vars on the container, because every process started with `docker exec` gets the container's env vars, the token with them.
 
-- **Users:** `learner` and `harness`, with the same uids as on the nodes. There is no Docker, and `learner` may run nothing through `sudo`. `harness` may run one thing, `learner`'s login shell as `learner`, through `/etc/sudoers.d/learner-shell`: that's how [the terminal](#the-learners-shell) opens, and it gives `harness` no root. The learner's root is inside the nodes: `ssh cp`, `ssh w1` and `ssh w2` work as either user with its own key, and `sudo` works there. A node's host key is trusted the first time it's seen.
+- **Users:** `learner` and `harness`, with the same uids as on the nodes. There is no Docker, and `learner` may run nothing through `sudo`. `harness` may run `learner`'s login shell as `learner`, alone or with `ssh` to one of the three nodes, through `/etc/sudoers.d/learner-shell`: that's how [the terminal](#the-learners-shell) opens, and it gives `harness` no root. The learner's root is inside the nodes: `ssh cp`, `ssh w1` and `ssh w2` work as either user with its own key, and `sudo` works there. A node's host key is trusted the first time it's seen.
 - **The harness** runs as `harness.service`, as its own user, with `Harness__Nodes` set to the three nodes, and restarts if it stops. With a setting missing it exits with code 2 and stays down, and `journalctl -u harness` names the setting.
 - **kubeconfig:** at boot, `kubeconfig@learner` and `kubeconfig@harness` fetch the cluster's admin kubeconfig from `cp` over ssh, point it at `https://cp:6443`, and write each user's own `~/.kube/config` once the API server answers. They retry every 2 s until then, and never overwrite a config that's there.
 - **The learner's limits:** 512 MiB of memory, one CPU and 256 processes, on systemd's `user-1000.slice` (CALL). They hold for every login session, so a learner's shell must be started as a login, with `su -l learner` or `sudo -u learner -i`. A plain `sudo -u learner bash` stays in the caller's cgroup and escapes them.
@@ -353,7 +354,7 @@ The `Connect` stream to `api` breaks when `envmgr` restarts or the stream fails.
 | `State` | `IAsyncEnumerable<HarnessFrame>`: cluster status, snapshots, diffs and events, in order. While the cluster boots, only `ClusterStatus` frames arrive, one per phase; diffs and events always follow a snapshot: the first one once the cluster is ready, and a fresh one after `RequestSnapshotAsync` and after the link comes back. Frames are kept from the moment the session opens until they are read; one reader; it ends when the session is disposed. |
 | `Link`, `LinkChanged` | `Live` or `Reconnecting`. The event carries `ReconnectAttempt` and `LastStateAt`, the fields of `SessionStatus` while reconnecting. |
 | `ExecAsync(target, argv, actor)` | Runs a command and returns `ExecResult`: stdout, stderr and the `ExecExit`. A failure the sandbox reports (unknown node, timeout, link down) is the `ExecExit`'s error, not an exception. |
-| `OpenTerminalAsync(cols, rows)` | Opens the learner's shell on the workstation and returns `TerminalOpenResult`: the `ISandboxTerminal`, or the `Error` that stopped it ([The terminal](#the-terminal)) |
+| `OpenTerminalAsync(target, cols, rows)` | Opens a terminal as the learner, on the workstation or on a node (without a target, the workstation), and returns `TerminalOpenResult`: the `ISandboxTerminal`, or the `Error` that stopped it ([The terminal](#the-terminal)) |
 | `RequestSnapshotAsync()` | Asks for a fresh snapshot, which arrives on `State` |
 
 `api` registers it once, and `Sandbox__Mode` picks the implementation:
@@ -388,16 +389,19 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 
 ### The terminal
 
-`ISandboxTerminal` follows the harness's `PtyOpen`, `PtyInput`, `PtyResize`, `PtyOutput` and `PtyClosed`:
+`ISandboxTerminal` follows the harness's `PtyOpen`, `PtyInput`, `PtyResize`, `PtyClose`, `PtyOutput` and `PtyClosed`:
 
 | Member | What it does |
 |---|---|
 | `Output` | `IAsyncEnumerable<ByteString>`: what the shell prints, as raw terminal bytes. Kept from the moment the terminal opens until it's read; one reader. It ends when the shell exits or the session is disposed. |
 | `WriteAsync(data)` | Sends keystrokes as the browser sent them. They may arrive in any pieces, even halfway through a character. |
 | `ResizeAsync(cols, rows)` | Changes the window size, 1 to 65535 each |
+| `CloseAsync()` | Hangs the shell up. `Output` ends and `ExitCode` is 129. Closing a closed terminal does nothing. |
 | `ExitCode` | The shell's exit code once it has exited. Not set while it runs, or when the session closed the terminal. |
 
-`WriteAsync` and `ResizeAsync` return an `Error`, or null when it worked, so `api` can pass a refusal on: a retryable `UNAVAILABLE` while the link is down, `NOT_FOUND` once the terminal is closed, `INVALID_ARGUMENT` for a bad size. A terminal stays open through a link drop. After the shell exits, such as when the learner types `exit`, `OpenTerminalAsync` opens a new one.
+`WriteAsync`, `ResizeAsync` and `CloseAsync` return an `Error`, or null when it worked, so `api` can pass a refusal on: a retryable `UNAVAILABLE` while the link is down, `NOT_FOUND` once the terminal is closed, `INVALID_ARGUMENT` for a bad size. A terminal stays open through a link drop. After the shell exits, such as when the learner types `exit`, `OpenTerminalAsync` opens a new one.
+
+A session has at most `TerminalLimits.MaxOpen` (6) terminals open, on any machines. One more is refused with `CONFLICT`; a terminal that exited or was closed doesn't count.
 
 ```csharp
 var opened = await sandbox.OpenTerminalAsync(resize.Cols, resize.Rows, cancellationToken);
@@ -412,7 +416,7 @@ await foreach (var data in terminal.Output.WithCancellation(cancellationToken))
 }
 ```
 
-In the real session, opening a terminal closes the one before it with exit code 129, and so does losing the sandbox. A reader that falls behind by more than 1024 chunks of output loses the oldest.
+In the real session, the first terminal hangs up any that an earlier session left in the sandbox, and losing the sandbox closes them all with exit code 129. A node that's down isn't refused there: the terminal opens, prints `ssh`'s message and ends with 255. A reader that falls behind by more than 1024 chunks of output loses the oldest.
 
 ### The real session
 
@@ -456,7 +460,7 @@ The other scripts start from the same cluster and loop forever too:
 - An event that happens again keeps its ID, and its count rises, as Kubernetes counts repeated events.
 - UIDs are version 8 UUIDs derived from the sandbox ID and the object's name, so one sandbox ID always gives the same UIDs. Edge IDs are `<type>:<from_id>:<to_id>`, with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses` as the type; the harness's topology uses the same names.
 - Exec returns `fake: ran <argv> on the workstation` (or `on w2`) and exit code 0. An unknown node is `NOT_FOUND`, an empty command or a missing actor `INVALID_ARGUMENT`.
-- **The terminal** is a small line editor with a prompt: it echoes what's typed and handles Enter, Backspace, Ctrl+C, Ctrl+D, Ctrl+L and Ctrl+U, and ignores arrow keys and Tab. It answers `kubectl get pods`, `nodes`, `deployments`, `replicasets` and `services` (and their short names) from the script's cluster at that moment, so it matches the canvas, plus `whoami`, `hostname`, `stty size` (the size from the last resize), `clear`, `help` and `exit`. Anything else answers that it's a fake and nothing ran. Each `OpenTerminalAsync` opens a separate terminal.
+- **The terminal** is a small line editor with a prompt: it echoes what's typed and handles Enter, Backspace, Ctrl+C, Ctrl+D, Ctrl+L and Ctrl+U, and ignores arrow keys and Tab. It answers `kubectl get pods`, `nodes`, `deployments`, `replicasets` and `services` (and their short names) from the script's cluster at that moment, so it matches the canvas, plus `whoami`, `hostname`, `stty size` (the size from the last resize), `clear`, `help` and `exit`. Anything else answers that it's a fake and nothing ran. Each `OpenTerminalAsync` opens a separate terminal, whose prompt names its machine (`learner@w1`). On a node it answers no `kubectl`. An unknown node is `NOT_FOUND`, and one that hasn't booted or that the script has taken down is a retryable `UNAVAILABLE`; a terminal that's open when its node goes down ends with 255.
 - `DropLink()` and `RestoreLink()` act out a link drop: `Reconnecting`, no frames, and exec and the terminal fail with a retryable `UNAVAILABLE`; then `Live`, the current `ClusterStatus` and, once the cluster has booted, a fresh snapshot. The script keeps running meanwhile, so that snapshot has a later revision. `RequestSnapshotAsync` does nothing while the link is down or the cluster boots, since a snapshot follows either way.
 
 ## Layout

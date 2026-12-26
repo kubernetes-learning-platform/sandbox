@@ -42,6 +42,8 @@ public sealed class Terminal : IDisposable
 
     public Task Finished { get; }
 
+    public bool IsOpen => !closing.IsCancellationRequested;
+
     public void Write(ByteString data) => input.Writer.TryWrite(data);
 
     public void Resize(ushort cols, ushort rows)

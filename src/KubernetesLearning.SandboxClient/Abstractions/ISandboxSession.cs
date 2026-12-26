@@ -14,7 +14,10 @@ public interface ISandboxSession : IAsyncDisposable
 
     Task<ExecResult> ExecAsync(Target target, IReadOnlyList<string> argv, Actor actor, CancellationToken cancellationToken = default);
 
-    Task<TerminalOpenResult> OpenTerminalAsync(uint cols, uint rows, CancellationToken cancellationToken = default);
+    Task<TerminalOpenResult> OpenTerminalAsync(Target target, uint cols, uint rows, CancellationToken cancellationToken = default);
+
+    Task<TerminalOpenResult> OpenTerminalAsync(uint cols, uint rows, CancellationToken cancellationToken = default) =>
+        OpenTerminalAsync(new Target { Workstation = new Workstation() }, cols, rows, cancellationToken);
 
     Task RequestSnapshotAsync(CancellationToken cancellationToken = default);
 }

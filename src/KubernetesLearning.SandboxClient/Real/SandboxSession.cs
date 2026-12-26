@@ -27,7 +27,8 @@ public sealed class SandboxSession : ISandboxSession
     private readonly TaskCompletionSource firstAttempt = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Backoff backoff = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), Random.Shared);
     private readonly Task run;
-    private SandboxTerminal? terminal;
+    private readonly Dictionary<string, SandboxTerminal> terminals = new(StringComparer.Ordinal);
+    private Task<Error?>? leftoversHungUp;
     private ChannelWriter<HarnessFrame>? outgoing;
     private SandboxLink link = SandboxLink.Reconnecting;
     private uint reconnectAttempt;
@@ -118,8 +119,9 @@ public sealed class SandboxSession : ISandboxSession
         }
     }
 
-    public async Task<TerminalOpenResult> OpenTerminalAsync(uint cols, uint rows, CancellationToken cancellationToken = default)
+    public async Task<TerminalOpenResult> OpenTerminalAsync(Target target, uint cols, uint rows, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(target);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         if ((LinkProblem() ?? TerminalSize.Check(cols, rows)) is { } refused)
@@ -127,11 +129,30 @@ public sealed class SandboxSession : ISandboxSession
             return new TerminalOpenResult(null, refused);
         }
 
+        if (await HangUpLeftoversAsync(cancellationToken).ConfigureAwait(false) is { } unsent)
+        {
+            return new TerminalOpenResult(null, unsent);
+        }
+
         var opened = new SandboxTerminal(Guid.NewGuid().ToString(), SendAsync);
-        var before = Interlocked.Exchange(ref terminal, opened);
-        before?.Close(SandboxTerminal.HungUp);
-        var frame = new HarnessFrame { PtyOpen = new PtyOpen { PtyId = opened.Id, Cols = cols, Rows = rows } };
-        if (await SendAsync(frame, cancellationToken).ConfigureAwait(false) is { } problem)
+        if (!TryAdd(opened))
+        {
+            return new TerminalOpenResult(null, TerminalLimits.Reached);
+        }
+
+        var frame = new HarnessFrame { PtyOpen = new PtyOpen { PtyId = opened.Id, Cols = cols, Rows = rows, Target = target.Clone() } };
+        Error? problem = null;
+        try
+        {
+            problem = await SendAsync(frame, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            opened.Close(SandboxTerminal.HungUp);
+            throw;
+        }
+
+        if (problem is not null)
         {
             opened.Close(SandboxTerminal.HungUp);
             return new TerminalOpenResult(null, problem);
@@ -176,7 +197,7 @@ public sealed class SandboxSession : ISandboxSession
         {
             frames.Writer.TryComplete();
             FailPending(Fail(ErrorCode.Unavailable, "The session was closed.", retryable: true));
-            Volatile.Read(ref terminal)?.Close(null);
+            CloseTerminals(null);
             stopping.Dispose();
         }
     }
@@ -377,7 +398,7 @@ public sealed class SandboxSession : ISandboxSession
         }
 
         FailPending(error);
-        Volatile.Read(ref terminal)?.Close(SandboxTerminal.HungUp);
+        CloseTerminals(SandboxTerminal.HungUp);
         frames.Writer.TryComplete();
     }
 
@@ -400,7 +421,57 @@ public sealed class SandboxSession : ISandboxSession
         LinkChanged?.Invoke(this, changed);
     }
 
-    private SandboxTerminal? TerminalOf(string id) => Volatile.Read(ref terminal) is { } open && open.Id == id ? open : null;
+    private async Task<Error?> HangUpLeftoversAsync(CancellationToken cancellationToken)
+    {
+        Task<Error?> sending;
+        lock (gate)
+        {
+            sending = leftoversHungUp ??= SendAsync(new HarnessFrame { PtyClose = new PtyClose() }, CancellationToken.None);
+        }
+
+        var problem = await sending.WaitAsync(cancellationToken).ConfigureAwait(false);
+        lock (gate)
+        {
+            if (problem is not null && leftoversHungUp == sending)
+            {
+                leftoversHungUp = null;
+            }
+        }
+
+        return problem;
+    }
+
+    private bool TryAdd(SandboxTerminal opened)
+    {
+        lock (gate)
+        {
+            foreach (var closed in terminals.Values.Where(terminal => !terminal.IsOpen).ToList())
+            {
+                terminals.Remove(closed.Id);
+            }
+
+            return terminals.Count < TerminalLimits.MaxOpen && terminals.TryAdd(opened.Id, opened);
+        }
+    }
+
+    private SandboxTerminal? TerminalOf(string id)
+    {
+        lock (gate)
+        {
+            return terminals.GetValueOrDefault(id);
+        }
+    }
+
+    private void CloseTerminals(int? exitCode)
+    {
+        lock (gate)
+        {
+            foreach (var terminal in terminals.Values)
+            {
+                terminal.Close(exitCode);
+            }
+        }
+    }
 
     private Error? LinkProblem()
     {

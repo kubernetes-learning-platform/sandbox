@@ -9,6 +9,8 @@ namespace KubernetesLearning.SandboxClient.Fakes.Terminals;
 internal sealed class FakeTerminal : ISandboxTerminal
 {
     private const int LineLimit = 4096;
+    private const int HungUp = 129;
+    private const int ConnectionLost = 255;
     private const string EraseOne = "\b \b";
     private const string ClearScreen = "\e[H\e[2J";
 
@@ -33,11 +35,22 @@ internal sealed class FakeTerminal : ISandboxTerminal
         this.linkProblem = linkProblem;
         this.cols = cols;
         this.rows = rows;
-        Send(FakeShell.Greeting + FakeShell.Prompt);
+        Send(FakeShell.Greeting + shell.Prompt);
         sessionClosed = sessionClosing.Register(() => Close(null));
     }
 
     public IAsyncEnumerable<ByteString> Output => output.Reader.ReadAllAsync();
+
+    public bool IsOpen
+    {
+        get
+        {
+            lock (gate)
+            {
+                return !closed;
+            }
+        }
+    }
 
     public int? ExitCode
     {
@@ -104,6 +117,30 @@ internal sealed class FakeTerminal : ISandboxTerminal
         return Task.FromResult<Error?>(null);
     }
 
+    public Task<Error?> CloseAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var problem = IsOpen ? linkProblem() : null;
+        if (problem is null)
+        {
+            Close(HungUp);
+        }
+
+        return Task.FromResult(problem);
+    }
+
+    public void LoseNode()
+    {
+        lock (gate)
+        {
+            if (!closed)
+            {
+                Send("\nclient_loop: send disconnect: Broken pipe\n");
+                Close(ConnectionLost);
+            }
+        }
+    }
+
     private Error? Problem() => closed
         ? new Error { Code = ErrorCode.NotFound, Message = "The terminal is closed." }
         : linkProblem();
@@ -128,14 +165,15 @@ internal sealed class FakeTerminal : ISandboxTerminal
                 break;
             case '\x03':
                 line.Clear();
-                reply.Append("^C\n").Append(FakeShell.Prompt);
+                reply.Append("^C\n").Append(shell.Prompt);
                 break;
             case '\x04' when line.Length == 0:
-                reply.Append("logout\n");
-                exitCode = 0;
+                var end = shell.LogOut(0);
+                reply.Append(end.Output);
+                exitCode = end.ExitCode;
                 break;
             case '\x0c':
-                reply.Append(ClearScreen).Append(FakeShell.Prompt).Append(line);
+                reply.Append(ClearScreen).Append(shell.Prompt).Append(line);
                 break;
             case '\x15':
                 while (line.Length > 0)
@@ -177,7 +215,7 @@ internal sealed class FakeTerminal : ISandboxTerminal
         exitCode = result.ExitCode;
         if (exitCode is null)
         {
-            reply.Append(FakeShell.Prompt);
+            reply.Append(shell.Prompt);
         }
     }
 

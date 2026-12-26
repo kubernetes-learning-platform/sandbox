@@ -22,6 +22,17 @@ internal sealed class SandboxTerminal(string id, Func<HarnessFrame, Cancellation
 
     public IAsyncEnumerable<ByteString> Output => output.Reader.ReadAllAsync();
 
+    public bool IsOpen
+    {
+        get
+        {
+            lock (gate)
+            {
+                return !closed;
+            }
+        }
+    }
+
     public int? ExitCode
     {
         get
@@ -55,6 +66,23 @@ internal sealed class SandboxTerminal(string id, Func<HarnessFrame, Cancellation
         cancellationToken.ThrowIfCancellationRequested();
         var frame = new HarnessFrame { PtyResize = new PtyResize { PtyId = Id, Cols = cols, Rows = rows } };
         return TerminalSize.Check(cols, rows) ?? await SendAsync(frame, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<Error?> CloseAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!IsOpen)
+        {
+            return null;
+        }
+
+        var problem = await send(new HarnessFrame { PtyClose = new PtyClose { PtyId = Id } }, cancellationToken).ConfigureAwait(false);
+        if (problem is null)
+        {
+            Close(HungUp);
+        }
+
+        return problem;
     }
 
     public void Append(ByteString data) => output.Writer.TryWrite(data);

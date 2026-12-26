@@ -33,6 +33,9 @@ public sealed class FrameRouter(ExecHandler exec, PtyHandler terminals, StatePub
             case HarnessFrame.BodyOneofCase.PtyResize:
                 await terminals.ResizeAsync(frame.PtyResize, connection);
                 break;
+            case HarnessFrame.BodyOneofCase.PtyClose:
+                await terminals.CloseAsync(frame.PtyClose, connection);
+                break;
             default:
                 Log.Info($"ignoring {frame.BodyCase} from envmgr: not supported yet");
                 break;
