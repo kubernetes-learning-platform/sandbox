@@ -10,6 +10,7 @@ public static class FrameDirections
         or HarnessFrame.BodyOneofCase.PtyOpen
         or HarnessFrame.BodyOneofCase.PtyInput
         or HarnessFrame.BodyOneofCase.PtyResize
+        or HarnessFrame.BodyOneofCase.PtyClose
         or HarnessFrame.BodyOneofCase.FileWrite
         or HarnessFrame.BodyOneofCase.FileRead
         or HarnessFrame.BodyOneofCase.ManifestRead

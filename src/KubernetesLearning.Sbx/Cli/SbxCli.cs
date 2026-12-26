@@ -21,7 +21,9 @@ public static class SbxCli
           list                    List the sandboxes
           watch <id>              Print a sandbox's status changes until it's destroyed
           topology <id>           Print a sandbox's cluster and every change to it
-          shell <id>              Open the learner's terminal; it ends when the shell exits
+          shell <id> [--node <name>]
+                                  Open a terminal as the learner, on the workstation or a node;
+                                  it ends when the shell exits
           exec <id> [--node <name>] [--every <seconds>] [--] <command> [<args>...]
                                   Run a command on the workstation, or on a node
           destroy <id>            Destroy a sandbox
@@ -58,7 +60,7 @@ public static class SbxCli
                 "watch" => await WatchAsync(client, SandboxIdOf(rest), output, cancellationToken),
                 "destroy" => await DestroyAsync(client, SandboxIdOf(rest), output, cancellationToken),
                 "topology" => await TopologyAsync(host, SandboxIdOf(rest), output, error, cancellationToken),
-                "shell" => await ShellAsync(host, SandboxIdOf(rest), error, cancellationToken),
+                "shell" => await ShellAsync(host, ParseShell(rest), error, cancellationToken),
                 "exec" => await ExecAsync(host, ParseExec(rest), error, cancellationToken),
                 var other => throw new UsageException($"There is no command '{other}'."),
             };
@@ -138,11 +140,11 @@ public static class SbxCli
         return 0;
     }
 
-    private static async Task<int> ShellAsync(Uri host, string sandboxId, TextWriter error, CancellationToken cancellationToken)
+    private static async Task<int> ShellAsync(Uri host, (string SandboxId, Target Target) shell, TextWriter error, CancellationToken cancellationToken)
     {
         using var factory = new SandboxSessionFactory();
-        await using var session = await factory.OpenAsync(sandboxId, host.AbsoluteUri, cancellationToken);
-        return await TerminalSession.RunAsync(session, error, cancellationToken);
+        await using var session = await factory.OpenAsync(shell.SandboxId, host.AbsoluteUri, cancellationToken);
+        return await TerminalSession.RunAsync(session, shell.Target, error, cancellationToken);
     }
 
     private static async Task<int> DestroyAsync(EnvironmentManagerClient client, string sandboxId, TextWriter output, CancellationToken cancellationToken)
@@ -154,7 +156,7 @@ public static class SbxCli
 
     private static async Task<int> ExecAsync(Uri host, ExecOptions options, TextWriter error, CancellationToken cancellationToken)
     {
-        var target = options.Node is null ? new Target { Workstation = new Workstation() } : new Target { Node = options.Node };
+        var target = TargetOf(options.Node);
         using var factory = new SandboxSessionFactory();
         await using var session = await factory.OpenAsync(options.SandboxId, host.AbsoluteUri, cancellationToken);
         if (options.Every is not { } every)
@@ -229,6 +231,16 @@ public static class SbxCli
 
     private static string SandboxIdOf(IReadOnlyList<string> args) =>
         args.Count == 2 ? args[1] : throw new UsageException($"{args[0]} takes one sandbox ID.");
+
+    private static Target TargetOf(string? node) =>
+        node is null ? new Target { Workstation = new Workstation() } : new Target { Node = node };
+
+    private static (string SandboxId, Target Target) ParseShell(IReadOnlyList<string> args) => args switch
+    {
+        [_, var id] => (id, TargetOf(null)),
+        [_, var id, "--node", var node] => (id, TargetOf(node)),
+        _ => throw new UsageException("shell takes a sandbox ID and, for a node, --node <name>."),
+    };
 
     private static ExecOptions ParseExec(IReadOnlyList<string> args)
     {

@@ -1,1 +1,1 @@
-harness ALL=(learner) NOPASSWD: /bin/bash ""
+harness ALL=(learner) NOPASSWD: /bin/bash "", /bin/bash -c ssh cp, /bin/bash -c ssh w1, /bin/bash -c ssh w2

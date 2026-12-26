@@ -12,4 +12,6 @@ public interface ISandboxTerminal
     Task<Error?> WriteAsync(ByteString data, CancellationToken cancellationToken = default);
 
     Task<Error?> ResizeAsync(uint cols, uint rows, CancellationToken cancellationToken = default);
+
+    Task<Error?> CloseAsync(CancellationToken cancellationToken = default);
 }

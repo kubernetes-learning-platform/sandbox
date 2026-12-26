@@ -16,6 +16,8 @@ public sealed class FakeSandboxSession : ISandboxSession
     private readonly Channel<HarnessFrame> frames =
         Channel.CreateUnbounded<HarnessFrame>(new UnboundedChannelOptions { SingleReader = true });
     private readonly Lock gate = new();
+    private readonly Lock opening = new();
+    private readonly List<(string? Node, FakeTerminal Terminal)> terminals = [];
     private readonly CancellationTokenSource stopping = new();
     private readonly FakeCluster cluster = new();
     private readonly IFakeScript script;
@@ -80,13 +82,29 @@ public sealed class FakeSandboxSession : ISandboxSession
         return Task.FromResult(new ExecResult(output, ByteString.Empty, exit));
     }
 
-    public Task<TerminalOpenResult> OpenTerminalAsync(uint cols, uint rows, CancellationToken cancellationToken = default)
+    public Task<TerminalOpenResult> OpenTerminalAsync(Target target, uint cols, uint rows, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(target);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult((LinkProblem() ?? TerminalSize.Check(cols, rows)) is { } problem
-            ? new TerminalOpenResult(null, problem)
-            : new TerminalOpenResult(new FakeTerminal(new FakeShell(Kubectl), LinkProblem, cols, rows, closing), null));
+        var node = target.MachineCase == Target.MachineOneofCase.Node ? target.Node : null;
+        lock (opening)
+        {
+            terminals.RemoveAll(terminal => !terminal.Terminal.IsOpen);
+            if ((LinkProblem() ?? Locate(target).Error ?? NodeProblem(node) ?? TerminalSize.Check(cols, rows)) is { } problem)
+            {
+                return Task.FromResult(new TerminalOpenResult(null, problem));
+            }
+
+            if (terminals.Count >= TerminalLimits.MaxOpen)
+            {
+                return Task.FromResult(new TerminalOpenResult(null, TerminalLimits.Reached));
+            }
+
+            var opened = new FakeTerminal(new FakeShell(Kubectl, node), LinkProblem, cols, rows, closing);
+            terminals.Add((node, opened));
+            return Task.FromResult(new TerminalOpenResult(opened, null));
+        }
     }
 
     public Task RequestSnapshotAsync(CancellationToken cancellationToken = default)
@@ -186,14 +204,38 @@ public sealed class FakeSandboxSession : ISandboxSession
             return ("", Fail(ErrorCode.InvalidArgument, "The command has no actor."));
         }
 
-        return target.MachineCase switch
+        return Locate(target);
+    }
+
+    private (string Place, Error? Error) Locate(Target target) =>
+        target.MachineCase switch
         {
             Target.MachineOneofCase.Workstation => ("the workstation", null),
             Target.MachineOneofCase.Node when script.Nodes.Contains(target.Node) => (target.Node, null),
             Target.MachineOneofCase.Node => ("", Fail(ErrorCode.NotFound, $"There is no node named '{target.Node}'.")),
-            Target.MachineOneofCase.None => ("", Fail(ErrorCode.InvalidArgument, "The command has no target.")),
-            _ => ("", Fail(ErrorCode.InvalidArgument, "The command's target is unknown.")),
+            Target.MachineOneofCase.None => ("", Fail(ErrorCode.InvalidArgument, "There is no target.")),
+            _ => ("", Fail(ErrorCode.InvalidArgument, "The target is unknown.")),
         };
+
+    private Error? NodeProblem(string? node)
+    {
+        lock (gate)
+        {
+            return node is null || cluster.OfKind("Node").Any(entity => entity.Name == node && entity.Status.Health == Health.Ok)
+                ? null
+                : Fail(ErrorCode.Unavailable, $"Couldn't reach {node} over ssh.", retryable: true);
+        }
+    }
+
+    private void LoseTerminals()
+    {
+        lock (opening)
+        {
+            foreach (var (_, terminal) in terminals.Where(terminal => NodeProblem(terminal.Node) is not null))
+            {
+                terminal.LoseNode();
+            }
+        }
     }
 
     private bool Booted => cluster.Revision > 0;
@@ -268,6 +310,8 @@ public sealed class FakeSandboxSession : ISandboxSession
                         Push(new HarnessFrame { ClusterEvent = clusterEvent }, now);
                     }
                 }
+
+                LoseTerminals();
             }
         }
     }
