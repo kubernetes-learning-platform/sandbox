@@ -6,7 +6,7 @@ Part of [kubernetes-learning-platform](https://github.com/kubernetes-learning-pl
 
 **Owner:** Filip · **Status:** in progress. There are no tests yet. Built so far:
 
-- **`SandboxClient`:** the fake with its `steady`, `rollout`, `crashloop` and `node-down` scripts (sandbox#7, sandbox#17), its boot stages and its terminals (sandbox#28, sandbox#49), and the real `SandboxSession`, which `sbx` uses (sandbox#10).
+- **`SandboxClient`:** the fake with its `steady`, `rollout`, `crashloop`, `node-down` and `scenario` scripts (sandbox#7, sandbox#17, sandbox#55), its boot stages and its terminals (sandbox#28, sandbox#49), and the real `SandboxSession`, which `sbx` uses (sandbox#10).
 - **The harness:** its connection, exec on the workstation (sandbox#8) and on nodes, and the report that the cluster is up (sandbox#14).
 - **`envmgr`:** its gRPC service, harness endpoint and relay on the process provider (sandbox#9), and the Sysbox provider, which makes real sandboxes (sandbox#15) that outlive a restart of `envmgr` (sandbox#16).
 - **`images/`:** the node image (sandbox#12) and the workstation image (sandbox#13), which the Sysbox provider uses.
@@ -355,6 +355,9 @@ The `Connect` stream to `api` breaks when `envmgr` restarts or the stream fails.
 | `Link`, `LinkChanged` | `Live` or `Reconnecting`. The event carries `ReconnectAttempt` and `LastStateAt`, the fields of `SessionStatus` while reconnecting. |
 | `ExecAsync(target, argv, actor)` | Runs a command and returns `ExecResult`: stdout, stderr and the `ExecExit`. A failure the sandbox reports (unknown node, timeout, link down) is the `ExecExit`'s error, not an exception. |
 | `OpenTerminalAsync(target, cols, rows)` | Opens a terminal as the learner, on the workstation or on a node (without a target, the workstation), and returns `TerminalOpenResult`: the `ISandboxTerminal`, or the `Error` that stopped it ([The terminal](#the-terminal)) |
+| `CheckAsync(checks)` | Runs a step's checks once and returns `CheckRunResult`: one `CheckResult` per check in the same order, or the `Error` that stopped the round. A check that doesn't pass isn't an error. |
+| `ApplyAsync(yaml, actor)` | Applies YAML as `kubectl apply` does and returns `ApplyResult`: a line per object, or its `Error` |
+| `ReadManifestAsync(entityId)` | Reads one resource's YAML and returns `ManifestResult`: the `Manifest`, or its `Error`, `NOT_FOUND` when the resource is gone |
 | `RequestSnapshotAsync()` | Asks for a fresh snapshot, which arrives on `State` |
 
 `api` registers it once, and `Sandbox__Mode` picks the implementation:
@@ -383,7 +386,7 @@ await foreach (var frame in sandbox.State.WithCancellation(cancellationToken))
 | Setting (in `api`) | Values |
 |---|---|
 | `Sandbox__Mode` | `Fake` or `Real`. Anything else fails at startup. Real mode needs the sandbox's `host` in `OpenAsync`, the `http://` address of its `envmgr`. |
-| `Sandbox__FakeScript` | `steady`, the default, or `rollout`, `crashloop` or `node-down` ([The fake](#the-fake)). |
+| `Sandbox__FakeScript` | `steady`, the default, or `rollout`, `crashloop`, `node-down` or `scenario` ([The fake](#the-fake)). |
 
 `AddSandboxClient` uses the `TimeProvider` registered in `api`, or the system clock. Tests can skip it and create `new FakeSandboxSession(id, "steady", fakeTimeProvider)` directly.
 
@@ -426,6 +429,7 @@ In the real session, the first terminal hangs up any that an earlier session lef
 - After a drop, it redials with exponential backoff from 1 s, doubling to at most 30 s, with full jitter, reset after a connection has stayed up for 30 s. Every failed dial raises `LinkChanged` with the next `ReconnectAttempt`, and every reattach raises it with `Live`. A stream that another `Connect` replaced (`ABORTED`) redials too, so after a short `sbx exec` against a sandbox that `api` holds, `api`'s session takes the stream back.
 - When `envmgr` says the sandbox doesn't exist (`NOT_FOUND`, or `INVALID_ARGUMENT` for a malformed ID), it stops redialing: `State` ends, and every exec, waiting or new, fails with that error.
 - Exec replies are matched by `request_id`. A command that's running when the link drops keeps waiting, because `envmgr` keeps the harness's replies until the stream is back. Without a reply within 90 s, the 60 s default timeout plus a margin, it fails with a retryable `UNAVAILABLE` that says the command may have run. A new exec while the link is down fails at once with a retryable `UNAVAILABLE` and the reason.
+- Checks, applies and manifest reads are matched by `request_id` too. Without an answer within 30 s, 90 s for an apply, they return a retryable `UNAVAILABLE`, and losing the sandbox answers them at once. The harness doesn't answer them yet (sandbox#56, sandbox#57).
 - `State` gets `TopologySnapshot`, `TopologyDiff`, `ClusterEvent` and `ClusterStatus`. Diffs and events are dropped after each (re)connect and after `RequestSnapshotAsync` until a snapshot arrives, so a snapshot always comes first. `RequestSnapshotAsync` does nothing while the link is down, since `envmgr` asks for a snapshot on every reattach.
 - Keepalive: an HTTP/2 ping after 20 s of silence, and the connection is dropped if no answer comes within 20 s.
 
@@ -448,7 +452,7 @@ The `steady` script is three nodes (`cp`, `w1`, `w2`), a Deployment `web` with t
 | 17 | The old pod and its edges are removed. The replacement is ContainerCreating, with a `runs_on` edge to the old pod's node. | `Scheduled` |
 | 20 | The replacement is Running and ready, its `selects` edge OK, the workloads 3 of 3 and Available, and the Service 3 endpoints. | `Pulled`, `Created`, `Started` |
 
-The other scripts start from the same cluster and loop forever too:
+Three other scripts start from the same cluster and loop forever too:
 
 | Script | What it acts out | Events |
 |---|---|---|
@@ -456,11 +460,21 @@ The other scripts start from the same cluster and loop forever too:
 | `crashloop` | 15 seconds in, the pod on `w1` exits with an error: Error, not ready, its `selects` edge `NOT_READY`, the Deployment and ReplicaSet Warning at 2 of 3 (`MinimumReplicasUnavailable`), and the Service 2 endpoints. It goes `CrashLoopBackOff`, restarts and crashes again after 10 and then 20 seconds, and 20 seconds later it stays Running. Its restarts keep rising from cycle to cycle. | `BackOff` warnings with a rising count, and `Pulled`, `Created`, `Started` on each restart |
 | `node-down` | 15 seconds in, the worker running the most pods goes NotReady (an Error cross) and its pods Unknown and not ready, with the Deployment and ReplicaSet Warning. 10 seconds later those pods are marked for deletion and stay Terminating, because their node is gone, while replacements start on the least loaded other nodes and are ready 3 seconds after that. 20 seconds later the node is Ready again and the stuck pods disappear. The next cycle takes down whichever worker then runs the most pods. | `NodeNotReady` on the node, and as warnings on its pods; `TaintManagerEviction`, `SuccessfulCreate`, `Scheduled`, `Pulled`, `Created`, `Started`, `NodeReady` |
 
+**`scenario`** is for building the scenario engine, its panel and the inspector. It doesn't loop: it waits for you. Namespace `shop` has the Deployment `web` with its three pods, and an Ingress `web` for `shop.localhost` whose Service doesn't exist, so its edge is `BROKEN`.
+
+- **Checks** of any kind fail while it's broken and pass once it's fixed, so every scenario can be played through on it. They don't look at the cluster. `observed` is what a real check would say, such as `404`, then the status the check expects.
+- **`fix`** in the workstation's terminal repairs it: the Service appears with its edges, and the checks pass.
+- **`ApplyAsync` as `ACTOR_SCENARIO`** breaks it again, as starting or resetting a step does. As the learner or the helper it only answers, like `kubectl`, and changes nothing. A document without an `apiVersion`, a `kind` or a name is `INVALID_ARGUMENT`.
+- On the other scripts, checks and `ApplyAsync` as `ACTOR_SCENARIO` return `INVALID_ARGUMENT`, because nothing there is a scenario.
+
+And for every script:
+
 - Every kind of change shows up: entities and edges added, changed and removed.
 - An event that happens again keeps its ID, and its count rises, as Kubernetes counts repeated events.
 - UIDs are version 8 UUIDs derived from the sandbox ID and the object's name, so one sandbox ID always gives the same UIDs. Edge IDs are `<type>:<from_id>:<to_id>`, with `owns`, `runs_on`, `routes_to`, `selects`, `mounts` or `uses` as the type; the harness's topology uses the same names.
+- `ReadManifestAsync` writes YAML from the script's cluster at that moment, so it matches the canvas.
 - Exec returns `fake: ran <argv> on the workstation` (or `on w2`) and exit code 0. An unknown node is `NOT_FOUND`, an empty command or a missing actor `INVALID_ARGUMENT`.
-- **The terminal** is a small line editor with a prompt: it echoes what's typed and handles Enter, Backspace, Ctrl+C, Ctrl+D, Ctrl+L and Ctrl+U, and ignores arrow keys and Tab. It answers `kubectl get pods`, `nodes`, `deployments`, `replicasets` and `services` (and their short names) from the script's cluster at that moment, so it matches the canvas, plus `whoami`, `hostname`, `stty size` (the size from the last resize), `clear`, `help` and `exit`. Anything else answers that it's a fake and nothing ran. Each `OpenTerminalAsync` opens a separate terminal, whose prompt names its machine (`learner@w1`). On a node it answers no `kubectl`. An unknown node is `NOT_FOUND`, and one that hasn't booted or that the script has taken down is a retryable `UNAVAILABLE`; a terminal that's open when its node goes down ends with 255.
+- **The terminal** is a small line editor with a prompt: it echoes what's typed and handles Enter, Backspace, Ctrl+C, Ctrl+D, Ctrl+L and Ctrl+U, and ignores arrow keys and Tab. It answers `kubectl get pods`, `nodes`, `deployments`, `replicasets`, `services` and `ingresses` (and their short names) from the script's cluster at that moment, so it matches the canvas, plus `whoami`, `hostname`, `stty size` (the size from the last resize), `clear`, `help` and `exit`. Anything else answers that it's a fake and nothing ran. Each `OpenTerminalAsync` opens a separate terminal, whose prompt names its machine (`learner@w1`). On a node it answers no `kubectl`. An unknown node is `NOT_FOUND`, and one that hasn't booted or that the script has taken down is a retryable `UNAVAILABLE`; a terminal that's open when its node goes down ends with 255.
 - `DropLink()` and `RestoreLink()` act out a link drop: `Reconnecting`, no frames, and exec and the terminal fail with a retryable `UNAVAILABLE`; then `Live`, the current `ClusterStatus` and, once the cluster has booted, a fresh snapshot. The script keeps running meanwhile, so that snapshot has a later revision. `RequestSnapshotAsync` does nothing while the link is down or the cluster boots, since a snapshot follows either way.
 
 ## Layout

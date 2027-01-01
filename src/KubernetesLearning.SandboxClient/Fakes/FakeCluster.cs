@@ -17,6 +17,13 @@ internal sealed class FakeCluster
 
     public Entity Get(string id) => entities[id].Clone();
 
+    public Entity? Find(string id) => entities.GetValueOrDefault(id)?.Clone();
+
+    public Entity? Find(string kind, string @namespace, string name) =>
+        entities.Values.FirstOrDefault(entity => entity.Kind == kind && entity.Namespace == @namespace && entity.Name == name)?.Clone();
+
+    public IReadOnlyList<Edge> EdgesFrom(string id) => [.. edges.Values.Where(edge => edge.FromId == id)];
+
     public IReadOnlyList<Entity> OfKind(string kind) =>
         [.. entities.Values.Where(entity => entity.Kind == kind).OrderBy(entity => entity.Name, StringComparer.Ordinal)];
 

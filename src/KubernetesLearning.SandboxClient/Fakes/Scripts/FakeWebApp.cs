@@ -15,12 +15,14 @@ internal sealed class FakeWebApp
     private static readonly string[] nodeNames = ["cp", "w1", "w2"];
 
     private readonly string sandboxId;
+    private readonly string appNamespace;
     private readonly Dictionary<string, uint> eventCounts = new(StringComparer.Ordinal);
     private int nextGeneration;
 
-    public FakeWebApp(string sandboxId)
+    public FakeWebApp(string sandboxId, string appNamespace = Namespace)
     {
         this.sandboxId = sandboxId;
+        this.appNamespace = appNamespace;
         DeploymentId = FakeIds.Uid($"{sandboxId}/deployment/{App}");
         ServiceId = FakeIds.Uid($"{sandboxId}/service/{App}");
     }
@@ -49,7 +51,7 @@ internal sealed class FakeWebApp
 
     public string NodeId(string node) => FakeIds.Uid($"{sandboxId}/node/{node}");
 
-    public List<FakePod> Seed(FakeCluster cluster, FakeReplicaSet replicaSet)
+    public List<FakePod> Seed(FakeCluster cluster, FakeReplicaSet replicaSet, bool withService = true)
     {
         for (var i = 0; i < nodeNames.Length; i++)
         {
@@ -59,7 +61,11 @@ internal sealed class FakeWebApp
         cluster.Upsert(DeploymentEntity(replicaSet.Image));
         cluster.Upsert(ReplicaSetEntity(replicaSet, Replicas, Replicas, Health.Ok));
         cluster.Upsert(Edge(EdgeType.Owns, DeploymentId, replicaSet.Id));
-        cluster.Upsert(ServiceEntity());
+        if (withService)
+        {
+            cluster.Upsert(ServiceEntity());
+        }
+
         var pods = new List<FakePod>();
         foreach (var node in nodeNames)
         {
@@ -68,10 +74,22 @@ internal sealed class FakeWebApp
             cluster.Upsert(PodEntity(pod));
             cluster.Upsert(Edge(EdgeType.Owns, replicaSet.Id, pod.Id));
             cluster.Upsert(Edge(EdgeType.RunsOn, pod.Id, NodeId(pod.Node)));
-            cluster.Upsert(Edge(EdgeType.Selects, ServiceId, pod.Id));
+            if (withService)
+            {
+                cluster.Upsert(Edge(EdgeType.Selects, ServiceId, pod.Id));
+            }
         }
 
         return pods;
+    }
+
+    public void AddService(FakeCluster cluster, IEnumerable<FakePod> pods)
+    {
+        cluster.Upsert(ServiceEntity());
+        foreach (var pod in pods)
+        {
+            cluster.Upsert(Edge(EdgeType.Selects, ServiceId, pod.Id));
+        }
     }
 
     public void AddReplicaSet(FakeCluster cluster, FakeReplicaSet replicaSet)
@@ -222,7 +240,7 @@ internal sealed class FakeWebApp
         Id = DeploymentId,
         Kind = "Deployment",
         ApiGroup = "apps",
-        Namespace = Namespace,
+        Namespace = appNamespace,
         Name = App,
         Status = new EntityStatus { Health = Health.Ok, Phase = "Available", Ready = Replicas, Desired = Replicas },
         Labels = { ["app"] = App },
@@ -230,12 +248,12 @@ internal sealed class FakeWebApp
         Facts = { Fact("Image", image), Fact("Strategy", "RollingUpdate") },
     };
 
-    private static Entity ReplicaSetEntity(FakeReplicaSet replicaSet, uint ready, uint desired, Health health) => new()
+    private Entity ReplicaSetEntity(FakeReplicaSet replicaSet, uint ready, uint desired, Health health) => new()
     {
         Id = replicaSet.Id,
         Kind = "ReplicaSet",
         ApiGroup = "apps",
-        Namespace = Namespace,
+        Namespace = appNamespace,
         Name = replicaSet.Name,
         Status = new EntityStatus { Health = health, Ready = ready, Desired = desired },
         Labels = { ["app"] = App, ["pod-template-hash"] = replicaSet.Hash },
@@ -247,7 +265,7 @@ internal sealed class FakeWebApp
     {
         Id = ServiceId,
         Kind = "Service",
-        Namespace = Namespace,
+        Namespace = appNamespace,
         Name = App,
         Status = new EntityStatus { Health = Health.Ok },
         Labels = { ["app"] = App },
@@ -261,11 +279,11 @@ internal sealed class FakeWebApp
         },
     };
 
-    private static Entity PodEntity(FakePod pod) => new()
+    private Entity PodEntity(FakePod pod) => new()
     {
         Id = pod.Id,
         Kind = "Pod",
-        Namespace = Namespace,
+        Namespace = appNamespace,
         Name = pod.Name,
         Status = new EntityStatus { Health = Health.Ok, Phase = "Running", Ready = 1, Desired = 1 },
         Labels = { ["app"] = App, ["pod-template-hash"] = pod.ReplicaSet.Hash },

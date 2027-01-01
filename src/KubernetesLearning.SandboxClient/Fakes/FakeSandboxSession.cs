@@ -21,6 +21,7 @@ public sealed class FakeSandboxSession : ISandboxSession
     private readonly CancellationTokenSource stopping = new();
     private readonly FakeCluster cluster = new();
     private readonly IFakeScript script;
+    private readonly IFakeScenario? scenario;
     private readonly TimeProvider time;
     private readonly CancellationToken closing;
     private readonly Task run;
@@ -38,6 +39,7 @@ public sealed class FakeSandboxSession : ISandboxSession
         this.time = time ?? TimeProvider.System;
         this.script = FakeScripts.Create(script, sandboxId)
             ?? throw new ArgumentException($"There is no fake script named '{script}'. The scripts are {string.Join(", ", Scripts)}.", nameof(script));
+        scenario = this.script as IFakeScenario;
         closing = stopping.Token;
         run = RunAsync(closing);
     }
@@ -101,10 +103,83 @@ public sealed class FakeSandboxSession : ISandboxSession
                 return Task.FromResult(new TerminalOpenResult(null, TerminalLimits.Reached));
             }
 
-            var opened = new FakeTerminal(new FakeShell(Kubectl, node), LinkProblem, cols, rows, closing);
+            var opened = new FakeTerminal(new FakeShell(Kubectl, node, scenario is null || node is not null ? null : Fix), LinkProblem, cols, rows, closing);
             terminals.Add((node, opened));
             return Task.FromResult(new TerminalOpenResult(opened, null));
         }
+    }
+
+    public Task<CheckRunResult> CheckAsync(IReadOnlyList<CheckSpec> checks, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(checks);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (gate)
+        {
+            if ((LinkProblem() ?? ClusterProblem() ?? ScenarioProblem()) is { } problem)
+            {
+                return Task.FromResult(new CheckRunResult([], problem));
+            }
+
+            return Task.FromResult(new CheckRunResult([.. checks.Select(check => FakeChecks.Run(cluster, check, scenario!.IsSolved))], null));
+        }
+    }
+
+    public Task<ApplyResult> ApplyAsync(string yaml, Actor actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(yaml);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = new ApplyResult { RequestId = Guid.NewGuid().ToString() };
+        lock (gate)
+        {
+            result.Error = actor == Actor.Unspecified
+                ? Fail(ErrorCode.InvalidArgument, "The apply has no actor.")
+                : LinkProblem() ?? ClusterProblem() ?? (actor == Actor.Scenario ? ScenarioProblem() : null);
+            if (result.Error is not null)
+            {
+                return Task.FromResult(result);
+            }
+
+            if (FakeApply.Run(cluster, yaml) is not { } applied)
+            {
+                result.Error = Fail(ErrorCode.InvalidArgument, "Every document needs an apiVersion, a kind and a name.");
+                return Task.FromResult(result);
+            }
+
+            result.Applied.AddRange(applied);
+            if (actor == Actor.Scenario)
+            {
+                Change(scenario!.Break);
+            }
+        }
+
+        return Task.FromResult(result);
+    }
+
+    public Task<ManifestResult> ReadManifestAsync(string entityId, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entityId);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = new ManifestResult { RequestId = Guid.NewGuid().ToString() };
+        lock (gate)
+        {
+            if ((LinkProblem() ?? ClusterProblem()) is { } problem)
+            {
+                result.Error = problem;
+            }
+            else if (cluster.Find(entityId) is { } entity)
+            {
+                result.Manifest = new Manifest { EntityId = entityId, Revision = cluster.Revision, Yaml = FakeManifest.Write(cluster, entity) };
+            }
+            else
+            {
+                result.Error = Fail(ErrorCode.NotFound, "That resource doesn't exist any more.");
+            }
+        }
+
+        return Task.FromResult(result);
     }
 
     public Task RequestSnapshotAsync(CancellationToken cancellationToken = default)
@@ -253,6 +328,43 @@ public sealed class FakeSandboxSession : ISandboxSession
                 : $"The connection to the server {script.Nodes[0]}:6443 was refused - did you specify the right host or port?\n";
         }
     }
+
+    private string Fix()
+    {
+        lock (gate)
+        {
+            if (!Booted)
+            {
+                return "The cluster is still starting. Try again in a moment.\n";
+            }
+
+            if (scenario!.IsSolved)
+            {
+                return "Nothing is broken.\n";
+            }
+
+            Change(scenario.Solve);
+            return "Fixed. The checks pass now.\n";
+        }
+    }
+
+    private void Change(Action<FakeCluster> change)
+    {
+        var now = time.GetUtcNow();
+        change(cluster);
+        if (cluster.Commit(now) is { } diff)
+        {
+            Push(new HarnessFrame { Diff = diff }, now);
+        }
+    }
+
+    private Error? ClusterProblem() => Booted
+        ? null
+        : Fail(ErrorCode.Unavailable, "The cluster is still starting.", retryable: true);
+
+    private Error? ScenarioProblem() => scenario is null
+        ? Fail(ErrorCode.InvalidArgument, "This fake script has no scenario. Set Sandbox__FakeScript to scenario.")
+        : null;
 
     private static Error Fail(ErrorCode code, string message, bool retryable = false) =>
         new() { Code = code, Message = message, Retryable = retryable };

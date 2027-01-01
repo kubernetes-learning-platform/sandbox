@@ -10,6 +10,7 @@ internal static class FakeScripts
             ["steady"] = sandboxId => new SteadyScript(sandboxId),
             ["rollout"] = sandboxId => new RolloutScript(sandboxId),
             ["crashloop"] = sandboxId => new CrashLoopScript(sandboxId),
+            ["scenario"] = sandboxId => new ScenarioScript(sandboxId),
             ["node-down"] = sandboxId => new NodeDownScript(sandboxId),
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
