@@ -12,6 +12,7 @@ public sealed class ClusterWatch
         ReplicaSets = new KubeStore<KubeWorkload>(changed);
         Services = new KubeStore<KubeService>(changed);
         EndpointSlices = new KubeStore<KubeEndpointSlice>(changed);
+        Ingresses = new KubeStore<KubeIngress>(changed);
         Events = new KubeEventFeed(changed);
 
         var nodes = new KubeWatcher<KubeNode>("api/v1/nodes", KubeJson.Default.KubeNode, Nodes, api, time);
@@ -21,13 +22,14 @@ public sealed class ClusterWatch
         var services = new KubeWatcher<KubeService>("api/v1/services", KubeJson.Default.KubeService, Services, api, time);
         var endpointSlices = new KubeWatcher<KubeEndpointSlice>(
             "apis/discovery.k8s.io/v1/endpointslices", KubeJson.Default.KubeEndpointSlice, EndpointSlices, api, time);
+        var ingresses = new KubeWatcher<KubeIngress>("apis/networking.k8s.io/v1/ingresses", KubeJson.Default.KubeIngress, Ingresses, api, time);
         var events = new KubeWatcher<KubeEvent>("api/v1/events", KubeJson.Default.KubeEvent, Events, api, time);
 
         Synced = Task.WhenAll(
-            nodes.Synced, pods.Synced, deployments.Synced, replicaSets.Synced, services.Synced, endpointSlices.Synced, events.Synced);
+            nodes.Synced, pods.Synced, deployments.Synced, replicaSets.Synced, services.Synced, endpointSlices.Synced, ingresses.Synced, events.Synced);
         runs =
         [
-            nodes.RunAsync, pods.RunAsync, deployments.RunAsync, replicaSets.RunAsync, services.RunAsync, endpointSlices.RunAsync, events.RunAsync,
+            nodes.RunAsync, pods.RunAsync, deployments.RunAsync, replicaSets.RunAsync, services.RunAsync, endpointSlices.RunAsync, ingresses.RunAsync, events.RunAsync,
         ];
     }
 
@@ -42,6 +44,8 @@ public sealed class ClusterWatch
     public KubeStore<KubeService> Services { get; }
 
     public KubeStore<KubeEndpointSlice> EndpointSlices { get; }
+
+    public KubeStore<KubeIngress> Ingresses { get; }
 
     public KubeEventFeed Events { get; }
 
