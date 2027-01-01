@@ -25,6 +25,29 @@ RUN set -eu; \
     printf '%s  k3s\n%s  k3s-airgap-images.tar.zst\n' "$binary_sha256" "$images_sha256" | sha256sum -c -; \
     chmod 0755 k3s
 
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS images
+
+ARG TARGETARCH
+ARG NGINX_1_30=sha256:3365b0811db5367912f2591c660ec6b4ec3795f3a9e02f675104d1bd25bbb652
+ARG NGINX_1_31=sha256:d7651a0bea498cc758e97b83fd83bfd43971169f4a5ef8009ccda1cec48813e7
+ARG BUSYBOX_1_38=sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates skopeo \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    add() { \
+      skopeo copy --quiet --insecure-policy --retry-times 3 --override-os linux --override-arch "$TARGETARCH" \
+        "docker://docker.io/library/$1@$3" "oci:/images:docker.io/library/$1:$2"; \
+    }; \
+    add nginx 1.30 "$NGINX_1_30"; \
+    add nginx 1.31 "$NGINX_1_31"; \
+    add nginx latest "$NGINX_1_31"; \
+    add busybox 1.38 "$BUSYBOX_1_38"; \
+    add busybox latest "$BUSYBOX_1_38"; \
+    tar -C /images -cf /sandbox-images.tar .
+
 FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 
 ENV container=docker
@@ -46,6 +69,8 @@ RUN apt-get update \
 
 COPY --from=k3s /k3s/k3s /usr/local/bin/k3s
 COPY --from=k3s /k3s/k3s-airgap-images.tar.zst /opt/kubelab/k3s-airgap-images.tar.zst
+COPY --from=images /sandbox-images.tar /opt/kubelab/sandbox-images.tar
+COPY --chmod=0644 files/local-images.yaml /opt/kubelab/local-images.yaml
 COPY --chmod=0644 files/k3s.service files/k3s-agent.service /etc/systemd/system/
 COPY --chmod=0644 files/ssh-host-keys.conf /etc/systemd/system/ssh.service.d/kubelab.conf
 COPY --chmod=0644 files/sshd.conf /etc/ssh/sshd_config.d/kubelab.conf
