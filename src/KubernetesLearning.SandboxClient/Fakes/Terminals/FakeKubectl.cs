@@ -61,6 +61,17 @@ internal static class FakeKubectl
                 FactOf(service, "Ports"),
                 Age(cluster, service, now),
             })),
+        ["get", "ingresses" or "ingress" or "ing"] => Table(
+            ["NAME", "CLASS", "HOSTS", "ADDRESS", "PORTS", "AGE"],
+            cluster.OfKind("Ingress").Select(ingress => new[]
+            {
+                ingress.Name,
+                FactOf(ingress, "Class"),
+                FactOf(ingress, "Host"),
+                string.Join(",", cluster.OfKind("Node").Select(node => FactOf(node, "Internal IP"))),
+                "80",
+                Age(cluster, ingress, now),
+            })),
         _ => null,
     };
 

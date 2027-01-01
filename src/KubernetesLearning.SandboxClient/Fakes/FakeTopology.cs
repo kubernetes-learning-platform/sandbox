@@ -13,6 +13,15 @@ internal static class FakeTopology
         State = state,
     };
 
+    public static Edge BrokenEdge(EdgeType type, string fromId, string missingTarget) => new()
+    {
+        Id = EdgeId(type, fromId, missingTarget),
+        Type = type,
+        FromId = fromId,
+        MissingTarget = missingTarget,
+        State = EdgeState.Broken,
+    };
+
     public static string EdgeId(EdgeType type, string fromId, string toId) => $"{TypeName(type)}:{fromId}:{toId}";
 
     public static Fact Fact(string key, string value) => new() { Key = key, Value = value };

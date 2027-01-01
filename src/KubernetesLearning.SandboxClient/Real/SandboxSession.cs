@@ -14,6 +14,7 @@ public sealed class SandboxSession : ISandboxSession
     public const int OutgoingCapacity = 256;
     public static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan ReplyLimit = TimeSpan.FromSeconds(90);
+    public static readonly TimeSpan ShortReplyLimit = TimeSpan.FromSeconds(30);
 
     private static readonly TimeSpan stableAfter = TimeSpan.FromSeconds(30);
 
@@ -22,6 +23,7 @@ public sealed class SandboxSession : ISandboxSession
     private readonly Channel<HarnessFrame> frames =
         Channel.CreateUnbounded<HarnessFrame>(new UnboundedChannelOptions { SingleReader = true });
     private readonly ConcurrentDictionary<string, PendingExec> pending = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<SandboxReply>> replies = new(StringComparer.Ordinal);
     private readonly Lock gate = new();
     private readonly CancellationTokenSource stopping = new();
     private readonly TaskCompletionSource firstAttempt = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -159,6 +161,38 @@ public sealed class SandboxSession : ISandboxSession
         }
 
         return new TerminalOpenResult(opened, null);
+    }
+
+    public async Task<CheckRunResult> CheckAsync(IReadOnlyList<CheckSpec> checks, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(checks);
+        var request = new CheckRequest { RequestId = Guid.NewGuid().ToString(), Checks = { checks.Select(check => check.Clone()) } };
+        var reply = await RequestAsync(
+            request.RequestId, new HarnessFrame { Check = request }, ShortReplyLimit, cancellationToken).ConfigureAwait(false);
+        return new CheckRunResult(reply.Frame?.CheckResults.Results ?? [], reply.Error);
+    }
+
+    public async Task<ApplyResult> ApplyAsync(string yaml, Actor actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(yaml);
+        var request = new ApplyRequest { RequestId = Guid.NewGuid().ToString(), Yaml = yaml, Actor = actor };
+        if (actor == Actor.Unspecified)
+        {
+            return new ApplyResult { RequestId = request.RequestId, Error = Fail(ErrorCode.InvalidArgument, "The apply has no actor.") };
+        }
+
+        var reply = await RequestAsync(
+            request.RequestId, new HarnessFrame { Apply = request }, ReplyLimit, cancellationToken).ConfigureAwait(false);
+        return reply.Frame?.ApplyResult ?? new ApplyResult { RequestId = request.RequestId, Error = reply.Error };
+    }
+
+    public async Task<ManifestResult> ReadManifestAsync(string entityId, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entityId);
+        var request = new ManifestRead { RequestId = Guid.NewGuid().ToString(), EntityId = entityId };
+        var reply = await RequestAsync(
+            request.RequestId, new HarnessFrame { ManifestRead = request }, ShortReplyLimit, cancellationToken).ConfigureAwait(false);
+        return reply.Frame?.ManifestResult ?? new ManifestResult { RequestId = request.RequestId, Error = reply.Error };
     }
 
     public async Task RequestSnapshotAsync(CancellationToken cancellationToken = default)
@@ -342,6 +376,15 @@ public sealed class SandboxSession : ISandboxSession
             case HarnessFrame.BodyOneofCase.PtyClosed:
                 TerminalOf(frame.PtyClosed.PtyId)?.Close(frame.PtyClosed.ExitCode);
                 break;
+            case HarnessFrame.BodyOneofCase.CheckResults:
+                Answer(frame.CheckResults.RequestId, frame);
+                break;
+            case HarnessFrame.BodyOneofCase.ApplyResult:
+                Answer(frame.ApplyResult.RequestId, frame);
+                break;
+            case HarnessFrame.BodyOneofCase.ManifestResult:
+                Answer(frame.ManifestResult.RequestId, frame);
+                break;
             case HarnessFrame.BodyOneofCase.Snapshot:
                 lock (gate)
                 {
@@ -501,8 +544,48 @@ public sealed class SandboxSession : ISandboxSession
             : Fail(ErrorCode.Unavailable, "The link to the sandbox dropped.", retryable: true);
     }
 
+    private async Task<SandboxReply> RequestAsync(string requestId, HarnessFrame request, TimeSpan limit, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        var reply = new TaskCompletionSource<SandboxReply>(TaskCreationOptions.RunContinuationsAsynchronously);
+        replies[requestId] = reply;
+        try
+        {
+            if (await SendAsync(request, cancellationToken).ConfigureAwait(false) is { } unsent)
+            {
+                return new SandboxReply(null, unsent);
+            }
+
+            var answered = reply.Task.WaitAsync(limit, time, cancellationToken);
+            return await Attempt.RunAsync<TimeoutException>(() => answered).ConfigureAwait(false) is null
+                ? await answered.ConfigureAwait(false)
+                : new SandboxReply(null, Fail(
+                    ErrorCode.Unavailable,
+                    string.Create(CultureInfo.InvariantCulture, $"The sandbox didn't answer within {limit.TotalSeconds:0} s."),
+                    retryable: true));
+        }
+        finally
+        {
+            replies.TryRemove(requestId, out _);
+        }
+    }
+
+    private void Answer(string requestId, HarnessFrame frame)
+    {
+        if (replies.TryRemove(requestId, out var reply))
+        {
+            reply.TrySetResult(new SandboxReply(frame, null));
+        }
+    }
+
     private void FailPending(Error error)
     {
+        foreach (var reply in replies.Values)
+        {
+            reply.TrySetResult(new SandboxReply(null, error.Clone()));
+        }
+
         foreach (var exec in pending.Values)
         {
             exec.Fail(error);
