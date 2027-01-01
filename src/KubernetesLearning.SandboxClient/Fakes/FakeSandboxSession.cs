@@ -103,14 +103,14 @@ public sealed class FakeSandboxSession : ISandboxSession
                 return Task.FromResult(new TerminalOpenResult(null, problem));
             }
 
-            if (terminals.Count >= TerminalLimits.MaxOpen)
-            {
-                return Task.FromResult(new TerminalOpenResult(null, TerminalLimits.Reached));
-            }
-
             if (terminals.Exists(terminal => terminal.Id == terminalId))
             {
                 return Task.FromResult(new TerminalOpenResult(null, TerminalLimits.AlreadyOpen));
+            }
+
+            if (terminals.Count >= TerminalLimits.MaxOpen)
+            {
+                return Task.FromResult(new TerminalOpenResult(null, TerminalLimits.Reached));
             }
 
             var opened = new FakeTerminal(new FakeShell(Kubectl, node, scenario is null || node is not null ? null : Fix), LinkProblem, cols, rows, closing);

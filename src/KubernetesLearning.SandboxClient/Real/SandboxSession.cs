@@ -132,9 +132,15 @@ public sealed class SandboxSession : ISandboxSession
         }
 
         var opened = await OpenAsync(terminalId, target, cols, rows, cancellationToken).ConfigureAwait(false);
-        if (opened.Terminal is { } terminal)
+        if (opened.Terminal is not SandboxTerminal terminal)
         {
-            await terminal.ResizeAsync(cols, rows, cancellationToken).ConfigureAwait(false);
+            return opened;
+        }
+
+        if (await terminal.ResizeAsync(cols, rows, cancellationToken).ConfigureAwait(false) is { } problem)
+        {
+            terminal.Close(SandboxTerminal.HungUp);
+            return new TerminalOpenResult(null, problem);
         }
 
         return opened;
@@ -515,16 +521,17 @@ public sealed class SandboxSession : ISandboxSession
                 terminals.Remove(closed.Id);
             }
 
+            if (terminals.ContainsKey(opened.Id))
+            {
+                return TerminalLimits.AlreadyOpen;
+            }
+
             if (terminals.Count >= TerminalLimits.MaxOpen)
             {
                 return TerminalLimits.Reached;
             }
 
-            if (!terminals.TryAdd(opened.Id, opened))
-            {
-                return TerminalLimits.AlreadyOpen;
-            }
-
+            terminals.Add(opened.Id, opened);
             earlyOutput.MoveTo(opened);
             return null;
         }
