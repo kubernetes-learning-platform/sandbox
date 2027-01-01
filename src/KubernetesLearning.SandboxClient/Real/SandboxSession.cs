@@ -30,6 +30,7 @@ public sealed class SandboxSession : ISandboxSession
     private readonly Backoff backoff = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), Random.Shared);
     private readonly Task run;
     private readonly Dictionary<string, SandboxTerminal> terminals = new(StringComparer.Ordinal);
+    private readonly EarlyOutput earlyOutput = new();
     private Task<Error?>? leftoversHungUp;
     private ChannelWriter<HarnessFrame>? outgoing;
     private SandboxLink link = SandboxLink.Reconnecting;
@@ -121,47 +122,26 @@ public sealed class SandboxSession : ISandboxSession
         }
     }
 
-    public async Task<TerminalOpenResult> OpenTerminalAsync(Target target, uint cols, uint rows, CancellationToken cancellationToken = default)
+    public async Task<TerminalOpenResult> OpenTerminalAsync(
+        string terminalId, Target target, uint cols, uint rows, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(target);
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
-        cancellationToken.ThrowIfCancellationRequested();
-        if ((LinkProblem() ?? TerminalSize.Check(cols, rows)) is { } refused)
+        ArgumentException.ThrowIfNullOrWhiteSpace(terminalId);
+        lock (gate)
         {
-            return new TerminalOpenResult(null, refused);
+            leftoversHungUp ??= Task.FromResult<Error?>(null);
         }
 
-        if (await HangUpLeftoversAsync(cancellationToken).ConfigureAwait(false) is { } unsent)
+        var opened = await OpenAsync(terminalId, target, cols, rows, cancellationToken).ConfigureAwait(false);
+        if (opened.Terminal is { } terminal)
         {
-            return new TerminalOpenResult(null, unsent);
+            await terminal.ResizeAsync(cols, rows, cancellationToken).ConfigureAwait(false);
         }
 
-        var opened = new SandboxTerminal(Guid.NewGuid().ToString(), SendAsync);
-        if (!TryAdd(opened))
-        {
-            return new TerminalOpenResult(null, TerminalLimits.Reached);
-        }
-
-        var frame = new HarnessFrame { PtyOpen = new PtyOpen { PtyId = opened.Id, Cols = cols, Rows = rows, Target = target.Clone() } };
-        Error? problem = null;
-        try
-        {
-            problem = await SendAsync(frame, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            opened.Close(SandboxTerminal.HungUp);
-            throw;
-        }
-
-        if (problem is not null)
-        {
-            opened.Close(SandboxTerminal.HungUp);
-            return new TerminalOpenResult(null, problem);
-        }
-
-        return new TerminalOpenResult(opened, null);
+        return opened;
     }
+
+    public Task<TerminalOpenResult> OpenTerminalAsync(Target target, uint cols, uint rows, CancellationToken cancellationToken = default) =>
+        OpenAsync(Guid.NewGuid().ToString(), target, cols, rows, cancellationToken);
 
     public async Task<CheckRunResult> CheckAsync(IReadOnlyList<CheckSpec> checks, CancellationToken cancellationToken = default)
     {
@@ -371,7 +351,7 @@ public sealed class SandboxSession : ISandboxSession
 
                 break;
             case HarnessFrame.BodyOneofCase.PtyOutput:
-                TerminalOf(frame.PtyOutput.PtyId)?.Append(frame.PtyOutput.Data);
+                Append(frame.PtyOutput);
                 break;
             case HarnessFrame.BodyOneofCase.PtyClosed:
                 TerminalOf(frame.PtyClosed.PtyId)?.Close(frame.PtyClosed.ExitCode);
@@ -464,6 +444,48 @@ public sealed class SandboxSession : ISandboxSession
         LinkChanged?.Invoke(this, changed);
     }
 
+    private async Task<TerminalOpenResult> OpenAsync(string terminalId, Target target, uint cols, uint rows, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        if ((LinkProblem() ?? TerminalSize.Check(cols, rows)) is { } refused)
+        {
+            return new TerminalOpenResult(null, refused);
+        }
+
+        if (await HangUpLeftoversAsync(cancellationToken).ConfigureAwait(false) is { } unsent)
+        {
+            return new TerminalOpenResult(null, unsent);
+        }
+
+        var opened = new SandboxTerminal(terminalId, SendAsync);
+        if (Add(opened) is { } full)
+        {
+            return new TerminalOpenResult(null, full);
+        }
+
+        var frame = new HarnessFrame { PtyOpen = new PtyOpen { PtyId = opened.Id, Cols = cols, Rows = rows, Target = target.Clone() } };
+        Error? problem = null;
+        try
+        {
+            problem = await SendAsync(frame, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            opened.Close(SandboxTerminal.HungUp);
+            throw;
+        }
+
+        if (problem is not null)
+        {
+            opened.Close(SandboxTerminal.HungUp);
+            return new TerminalOpenResult(null, problem);
+        }
+
+        return new TerminalOpenResult(opened, null);
+    }
+
     private async Task<Error?> HangUpLeftoversAsync(CancellationToken cancellationToken)
     {
         Task<Error?> sending;
@@ -484,7 +506,7 @@ public sealed class SandboxSession : ISandboxSession
         return problem;
     }
 
-    private bool TryAdd(SandboxTerminal opened)
+    private Error? Add(SandboxTerminal opened)
     {
         lock (gate)
         {
@@ -493,7 +515,33 @@ public sealed class SandboxSession : ISandboxSession
                 terminals.Remove(closed.Id);
             }
 
-            return terminals.Count < TerminalLimits.MaxOpen && terminals.TryAdd(opened.Id, opened);
+            if (terminals.Count >= TerminalLimits.MaxOpen)
+            {
+                return TerminalLimits.Reached;
+            }
+
+            if (!terminals.TryAdd(opened.Id, opened))
+            {
+                return TerminalLimits.AlreadyOpen;
+            }
+
+            earlyOutput.MoveTo(opened);
+            return null;
+        }
+    }
+
+    private void Append(PtyOutput output)
+    {
+        lock (gate)
+        {
+            if (terminals.TryGetValue(output.PtyId, out var terminal))
+            {
+                terminal.Append(output.Data);
+            }
+            else
+            {
+                earlyOutput.Add(output.PtyId, output.Data);
+            }
         }
     }
 
