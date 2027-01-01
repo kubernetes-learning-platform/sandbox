@@ -26,7 +26,8 @@ public sealed class TopologyBuilder
             cluster.ReplicaSets.List(),
             cluster.Deployments.List(),
             cluster.Services.List(),
-            cluster.EndpointSlices.List());
+            cluster.EndpointSlices.List(),
+            cluster.Ingresses.List());
         return (builder.entities, builder.edges);
     }
 
@@ -38,7 +39,8 @@ public sealed class TopologyBuilder
         IReadOnlyList<KubeWorkload> replicaSets,
         IReadOnlyList<KubeWorkload> deployments,
         IReadOnlyList<KubeService> services,
-        IReadOnlyList<KubeEndpointSlice> endpointSlices)
+        IReadOnlyList<KubeEndpointSlice> endpointSlices,
+        IReadOnlyList<KubeIngress> ingresses)
     {
         var nodesByName = new Dictionary<string, KubeNode>(StringComparer.Ordinal);
         foreach (var node in nodes)
@@ -72,6 +74,13 @@ public sealed class TopologyBuilder
                 service,
                 podsByNamespace[serviceNamespace],
                 [.. endpoints[(serviceNamespace, service.Metadata.Name)].SelectMany(list => list)]);
+        }
+
+        var servicesByName = services.ToDictionary(
+            service => (service.Metadata.Namespace ?? string.Empty, service.Metadata.Name), service => service.Metadata.Uid);
+        foreach (var ingress in ingresses)
+        {
+            AddIngress(ingress, servicesByName);
         }
 
         AddOwners(pods);
@@ -139,13 +148,8 @@ public sealed class TopologyBuilder
 
     private void AddService(KubeService service, IEnumerable<KubePod> pods, IReadOnlyList<KubeEndpointSlice.Endpoint> endpoints)
     {
-        var terminating = service.Metadata.DeletionTimestamp is not null;
         var entity = NewEntity(service.Metadata, "Service");
-        entity.Status = new EntityStatus
-        {
-            Health = terminating ? Health.Terminating : Health.Ok,
-            Reason = terminating ? "Terminating" : string.Empty,
-        };
+        entity.Status = ExistingStatus(service.Metadata);
         entity.Selector.Add(Copy(service.Spec?.Selector));
         AddFact(entity, "Type", service.Spec?.Type);
         AddFact(entity, "Cluster IP", service.Spec?.ClusterIP);
@@ -174,6 +178,28 @@ public sealed class TopologyBuilder
         }
     }
 
+    private void AddIngress(KubeIngress ingress, Dictionary<(string Namespace, string Name), string> services)
+    {
+        var entity = NewEntity(ingress.Metadata, "Ingress");
+        entity.ApiGroup = "networking.k8s.io";
+        entity.Status = ExistingStatus(ingress.Metadata);
+        AddFact(entity, "Class", ingress.Spec?.IngressClassName);
+        AddFact(entity, "Host", Distinct((ingress.Spec?.Rules ?? []).Select(rule => rule.Host)));
+        AddFact(entity, "Path", Distinct(ingress.Paths.Select(path => path.Path)));
+        entities[entity.Id] = entity;
+        foreach (var name in ingress.ServiceNames)
+        {
+            if (services.TryGetValue((entity.Namespace, name), out var serviceId))
+            {
+                AddEdge(EdgeType.RoutesTo, entity.Id, serviceId, EdgeState.Ok);
+            }
+            else
+            {
+                AddBrokenEdge(EdgeType.RoutesTo, entity.Id, $"Service {entity.Namespace}/{name}");
+            }
+        }
+    }
+
     private void AddOwners(IEnumerable<IKubeObject> items)
     {
         foreach (var item in items)
@@ -192,6 +218,19 @@ public sealed class TopologyBuilder
         var id = EdgeId(type, fromId, toId);
         edges[id] = new Edge { Id = id, Type = type, FromId = fromId, ToId = toId, State = state };
     }
+
+    private void AddBrokenEdge(EdgeType type, string fromId, string missingTarget)
+    {
+        var id = EdgeId(type, fromId, missingTarget);
+        edges[id] = new Edge { Id = id, Type = type, FromId = fromId, MissingTarget = missingTarget, State = EdgeState.Broken };
+    }
+
+    private static EntityStatus ExistingStatus(KubeMetadata metadata) => metadata.DeletionTimestamp is null
+        ? new EntityStatus { Health = Health.Ok }
+        : new EntityStatus { Health = Health.Terminating, Reason = "Terminating" };
+
+    private static string Distinct(IEnumerable<string?> values) =>
+        string.Join(", ", values.Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.Ordinal));
 
     private static Entity NewEntity(KubeMetadata metadata, string kind)
     {
@@ -245,6 +284,7 @@ public sealed class TopologyBuilder
         EdgeType.Owns => "owns",
         EdgeType.RunsOn => "runs_on",
         EdgeType.Selects => "selects",
+        EdgeType.RoutesTo => "routes_to",
         _ => throw new ArgumentOutOfRangeException(nameof(type), type, "The harness doesn't make this edge."),
     };
 }

@@ -11,5 +11,6 @@ namespace KubernetesLearning.Harness.Watch;
 [JsonSerializable(typeof(KubeWorkload))]
 [JsonSerializable(typeof(KubeService))]
 [JsonSerializable(typeof(KubeEndpointSlice))]
+[JsonSerializable(typeof(KubeIngress))]
 [JsonSerializable(typeof(KubeEvent))]
 public sealed partial class KubeJson : JsonSerializerContext;
