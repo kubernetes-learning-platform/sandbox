@@ -9,6 +9,7 @@ After=network-online.target
 Type=notify
 ExecStartPre=/bin/mkdir -p /var/lib/rancher/k3s/agent/images
 ExecStartPre=/bin/ln -sf /opt/kubelab/k3s-airgap-images.tar.zst /var/lib/rancher/k3s/agent/images/k3s-airgap-images.tar.zst
+ExecStartPre=/bin/ln -sf /opt/kubelab/sandbox-images.tar /var/lib/rancher/k3s/agent/images/sandbox-images.tar
 ExecStart=/usr/local/bin/k3s agent --node-name %H --server https://cp:6443 --token-file /etc/kubelab/cluster-token
 KillMode=process
 Delegate=yes
