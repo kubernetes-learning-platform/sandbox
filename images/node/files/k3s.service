@@ -7,11 +7,10 @@ After=network-online.target
 
 [Service]
 Type=notify
-ExecStartPre=/bin/mkdir -p /var/lib/rancher/k3s/agent/images /var/lib/rancher/k3s/server/manifests
-ExecStartPre=/bin/ln -sf /opt/kubelab/k3s-airgap-images.tar.zst /var/lib/rancher/k3s/agent/images/k3s-airgap-images.tar.zst
-ExecStartPre=/bin/ln -sf /opt/kubelab/sandbox-images.tar /var/lib/rancher/k3s/agent/images/sandbox-images.tar
-ExecStartPre=/bin/cp /opt/kubelab/local-images.yaml /var/lib/rancher/k3s/server/manifests/local-images.yaml
-ExecStart=/usr/local/bin/k3s server --node-name %H --tls-san cp --token-file /etc/kubelab/cluster-token
+ExecStartPre=/bin/mkdir -p /var/lib/rancher/k3s/agent/images /var/lib/rancher/k3s/server
+ExecStartPre=/bin/ln -sf /opt/kubelab/images.tar /var/lib/rancher/k3s/agent/images/images.tar
+ExecStartPre=/bin/cp -r /opt/kubelab/manifests /var/lib/rancher/k3s/server/
+ExecStart=/usr/local/bin/k3s server --node-name %H --tls-san cp --token-file /etc/kubelab/cluster-token --disable=traefik,gateway-api-crd --disable-helm-controller
 KillMode=process
 Delegate=yes
 LimitNOFILE=1048576
