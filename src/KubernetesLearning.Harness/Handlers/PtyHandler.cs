@@ -31,7 +31,7 @@ public sealed class PtyHandler(IReadOnlyList<string> nodes, TimeProvider time) :
         ArgumentNullException.ThrowIfNull(connection);
         if (Find(request.PtyId) is not null)
         {
-            Log.Warn($"terminal {request.PtyId}: already open");
+            Log.Info($"terminal {request.PtyId}: already open, so it carries on");
             return;
         }
 

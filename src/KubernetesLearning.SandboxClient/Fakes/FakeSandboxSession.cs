@@ -17,7 +17,7 @@ public sealed class FakeSandboxSession : ISandboxSession
         Channel.CreateUnbounded<HarnessFrame>(new UnboundedChannelOptions { SingleReader = true });
     private readonly Lock gate = new();
     private readonly Lock opening = new();
-    private readonly List<(string? Node, FakeTerminal Terminal)> terminals = [];
+    private readonly List<(string Id, string? Node, FakeTerminal Terminal)> terminals = [];
     private readonly CancellationTokenSource stopping = new();
     private readonly FakeCluster cluster = new();
     private readonly IFakeScript script;
@@ -84,8 +84,13 @@ public sealed class FakeSandboxSession : ISandboxSession
         return Task.FromResult(new ExecResult(output, ByteString.Empty, exit));
     }
 
-    public Task<TerminalOpenResult> OpenTerminalAsync(Target target, uint cols, uint rows, CancellationToken cancellationToken = default)
+    public Task<TerminalOpenResult> OpenTerminalAsync(Target target, uint cols, uint rows, CancellationToken cancellationToken = default) =>
+        OpenTerminalAsync(Guid.NewGuid().ToString(), target, cols, rows, cancellationToken);
+
+    public Task<TerminalOpenResult> OpenTerminalAsync(
+        string terminalId, Target target, uint cols, uint rows, CancellationToken cancellationToken = default)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(terminalId);
         ArgumentNullException.ThrowIfNull(target);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
@@ -98,13 +103,18 @@ public sealed class FakeSandboxSession : ISandboxSession
                 return Task.FromResult(new TerminalOpenResult(null, problem));
             }
 
+            if (terminals.Exists(terminal => terminal.Id == terminalId))
+            {
+                return Task.FromResult(new TerminalOpenResult(null, TerminalLimits.AlreadyOpen));
+            }
+
             if (terminals.Count >= TerminalLimits.MaxOpen)
             {
                 return Task.FromResult(new TerminalOpenResult(null, TerminalLimits.Reached));
             }
 
             var opened = new FakeTerminal(new FakeShell(Kubectl, node, scenario is null || node is not null ? null : Fix), LinkProblem, cols, rows, closing);
-            terminals.Add((node, opened));
+            terminals.Add((terminalId, node, opened));
             return Task.FromResult(new TerminalOpenResult(opened, null));
         }
     }
@@ -306,7 +316,7 @@ public sealed class FakeSandboxSession : ISandboxSession
     {
         lock (opening)
         {
-            foreach (var (_, terminal) in terminals.Where(terminal => NodeProblem(terminal.Node) is not null))
+            foreach (var (_, _, terminal) in terminals.Where(terminal => NodeProblem(terminal.Node) is not null))
             {
                 terminal.LoseNode();
             }

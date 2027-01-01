@@ -364,6 +364,7 @@ The `Connect` stream to `api` breaks when `envmgr` restarts or the stream fails.
 | `Link`, `LinkChanged` | `Live` or `Reconnecting`. The event carries `ReconnectAttempt` and `LastStateAt`, the fields of `SessionStatus` while reconnecting. |
 | `ExecAsync(target, argv, actor)` | Runs a command and returns `ExecResult`: stdout, stderr and the `ExecExit`. A failure the sandbox reports (unknown node, timeout, link down) is the `ExecExit`'s error, not an exception. |
 | `OpenTerminalAsync(target, cols, rows)` | Opens a terminal as the learner, on the workstation or on a node (without a target, the workstation), and returns `TerminalOpenResult`: the `ISandboxTerminal`, or the `Error` that stopped it ([The terminal](#the-terminal)) |
+| `OpenTerminalAsync(terminalId, target, cols, rows)` | The same, under an id that `api` chooses and can use again after a restart: if that terminal is still open in the sandbox, its shell carries on ([After a restart](#after-an-api-restart)) |
 | `CheckAsync(checks)` | Runs a step's checks once and returns `CheckRunResult`: one `CheckResult` per check in the same order, or the `Error` that stopped the round. A check that doesn't pass isn't an error. |
 | `ApplyAsync(yaml, actor)` | Applies YAML as `kubectl apply` does and returns `ApplyResult`: a line per object, or its `Error` |
 | `ReadManifestAsync(entityId)` | Reads one resource's YAML and returns `ManifestResult`: the `Manifest`, or its `Error`, `NOT_FOUND` when the resource is gone |
@@ -428,7 +429,13 @@ await foreach (var data in terminal.Output.WithCancellation(cancellationToken))
 }
 ```
 
-In the real session, the first terminal hangs up any that an earlier session left in the sandbox, and losing the sandbox closes them all with exit code 129. A node that's down isn't refused there: the terminal opens, prints `ssh`'s message and ends with 255. A reader that falls behind by more than 1024 chunks of output loses the oldest.
+#### After an api restart
+
+Shells live in the sandbox, so they outlast `api`. To get one back, open it under the id it had: the harness ignores the request to open a terminal that is already open, and the new session simply becomes its reader, at the new size. What the shell printed while `api` was away arrives first, up to 256 KiB in the session and 1024 frames in `envmgr`. If the shell has exited meanwhile, a new one starts under the same id. An id that this session has open already is refused with `CONFLICT`. Don't reuse an id right after `CloseAsync`, or the old shell's end may close the new one.
+
+Without an id, a terminal gets a random one, and the first of a session hangs up everything an earlier session left open. So use one way or the other, not both.
+
+In the real session, losing the sandbox closes them all with exit code 129. A node that's down isn't refused there: the terminal opens, prints `ssh`'s message and ends with 255. A reader that falls behind by more than 1024 chunks of output loses the oldest.
 
 ### The real session
 
